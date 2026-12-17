@@ -46,8 +46,13 @@ jobs:
       - name: Verify CLI flags (--help and --dump-sensors)
         shell: pwsh
         run: |
-          .\target\release\msi_lite.exe --help
-          .\target\release\msi_lite.exe --dump-sensors
+          $helpOut = .\target\release\msi_lite.exe --help | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--help exited with $LASTEXITCODE" }
+          Write-Host $helpOut
+          $dumpOut = .\target\release\msi_lite.exe --dump-sensors | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--dump-sensors exited with $LASTEXITCODE" }
+          $null = $dumpOut | ConvertFrom-Json
+          Write-Host $dumpOut
 
       - name: Upload release binary artifact
         uses: actions/upload-artifact@v4
