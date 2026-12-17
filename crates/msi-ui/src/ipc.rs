@@ -1,7 +1,9 @@
 use crate::error::UiError;
 use msi_contracts::{TelemetrySnapshot, UiCommand, UiStateInit};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
 
 /// Messages sent from the `--ui-window` client process to the tray IPC server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,9 +56,15 @@ pub fn read_ipc_line<R: BufRead, T: for<'de> Deserialize<'de>>(
     let mut buf = String::new();
     loop {
         buf.clear();
-        let bytes = reader.read_line(&mut buf)?;
+        let mut limited = reader.take(MAX_IPC_LINE_BYTES + 1);
+        let bytes = limited.read_line(&mut buf)?;
         if bytes == 0 {
             return Ok(None);
+        }
+        if (bytes as u64) > MAX_IPC_LINE_BYTES && !buf.ends_with('\n') {
+            return Err(UiError::Protocol(format!(
+                "IPC line exceeded maximum size ({MAX_IPC_LINE_BYTES} bytes)"
+            )));
         }
         if !buf.trim().is_empty() {
             return decode_ipc_line(&buf).map(Some);
@@ -69,6 +77,7 @@ mod tests {
     use super::*;
     use msi_contracts::{
         BackendKind, CurveConfig, FanProfile, PollingConfig, SafetyState, TelemetrySnapshot,
+        UiSettings,
     };
     use std::io::Cursor;
 
@@ -89,6 +98,9 @@ mod tests {
             active_profile: FanProfile::Balanced,
             target_duty_pct: Some(45),
             fan_write_enabled: false,
+            board_verified: false,
+            super_io_chip: None,
+            conflict_apps: vec![],
             status_note: Some("Read-only mode".to_string()),
         }
     }
@@ -123,6 +135,8 @@ mod tests {
             polling: PollingConfig::default(),
             power_plans: vec![],
             fan_write_enabled: false,
+            board_verified: false,
+            ui_settings: UiSettings::default(),
             log_path: "logs/msi_lite.log".to_string(),
             config_path: "config/msi_lite.toml".to_string(),
             usb_hid_notes: "0 MSI Mystic Light USB HID devices detected".to_string(),

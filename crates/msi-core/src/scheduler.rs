@@ -345,6 +345,11 @@ impl TelemetryScheduler {
                 Self::persist_config(cfg);
                 (false, Some("Polling config updated".to_string()), true)
             }
+            UiCommand::UpdateUiSettings(ui_settings) => {
+                cfg.app_config.ui = ui_settings;
+                Self::persist_config(cfg);
+                (false, Some("UI settings updated".to_string()), true)
+            }
             UiCommand::SetPowerPlan(guid) => {
                 let note = match cfg.power.set_active_plan(&guid) {
                     Ok(()) => {
@@ -428,10 +433,16 @@ impl TelemetryScheduler {
             }
         };
 
-        let gpu = cfg.gpu.read_gpu();
+        let mut gpu = cfg.gpu.read_gpu();
+        if let (Some(ref mut gpu_metrics), Some(rpm)) = (&mut gpu, sample.gpu_fan_rpm) {
+            if gpu_metrics.fan_rpm.is_none() {
+                gpu_metrics.fan_rpm = Some(rpm);
+            }
+        }
         let sys = cfg.system.sample_system();
         let active_power_plan = cfg.power.active_plan().ok().flatten();
         let fan_write_enabled = !cfg.fan.is_dry_run() && cfg.fan.can_write_verified();
+        let board_verified = cfg.fan.can_write_verified();
 
         let requested_duty = match cfg.app_config.active_profile {
             FanProfile::BiosAuto => None,
@@ -487,6 +498,9 @@ impl TelemetryScheduler {
             active_profile: cfg.app_config.active_profile,
             target_duty_pct: decision.target_duty_pct,
             fan_write_enabled,
+            board_verified,
+            super_io_chip: sample.super_io_chip,
+            conflict_apps: Vec::new(),
             status_note,
         }
     }
@@ -508,10 +522,16 @@ pub fn collect_once(
         Err(err) => (SensorSample::default(), Some(err.to_string())),
     };
 
-    let gpu_metrics = gpu.read_gpu();
+    let mut gpu_metrics = gpu.read_gpu();
+    if let (Some(ref mut g), Some(rpm)) = (&mut gpu_metrics, sample.gpu_fan_rpm) {
+        if g.fan_rpm.is_none() {
+            g.fan_rpm = Some(rpm);
+        }
+    }
     let sys = system.sample_system();
     let active_power_plan: Option<PowerPlanInfo> = power.active_plan().ok().flatten();
     let fan_write_enabled = !fan.is_dry_run() && fan.can_write_verified();
+    let board_verified = fan.can_write_verified();
 
     let requested_duty = match config.active_profile {
         FanProfile::BiosAuto => None,
@@ -547,6 +567,9 @@ pub fn collect_once(
         active_profile: config.active_profile,
         target_duty_pct: decision.target_duty_pct,
         fan_write_enabled,
+        board_verified,
+        super_io_chip: sample.super_io_chip,
+        conflict_apps: Vec::new(),
         status_note: sample.status_note.or(sensor_err_note),
     }
 }

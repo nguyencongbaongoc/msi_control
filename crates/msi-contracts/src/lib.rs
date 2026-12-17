@@ -143,6 +143,32 @@ impl Default for PollingConfig {
     }
 }
 
+/// Origin of a fan tachometer reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FanSource {
+    #[default]
+    Motherboard,
+    Gpu,
+}
+
+/// UI color theme selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+/// User interface preferences persisted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub theme: ThemeMode,
+    pub reduced_motion: bool,
+    pub autostart_enabled: bool,
+}
+
 /// Single fan header reading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FanReading {
@@ -150,6 +176,10 @@ pub struct FanReading {
     pub label: String,
     pub rpm: u32,
     pub duty_pct: Option<u8>,
+    #[serde(default)]
+    pub source: FanSource,
+    #[serde(default)]
+    pub verified_pwm: bool,
 }
 
 /// GPU telemetry collected via NVML (optional when no NVIDIA GPU is available).
@@ -163,6 +193,8 @@ pub struct GpuMetrics {
     pub clock_mhz: Option<u32>,
     pub power_w: Option<f32>,
     pub fan_pct: Option<u32>,
+    #[serde(default)]
+    pub fan_rpm: Option<u32>,
 }
 
 /// Available Windows Power Plan metadata.
@@ -179,6 +211,10 @@ pub struct SensorSample {
     pub cpu_temp_c: Option<f32>,
     pub mobo_temp_c: Option<f32>,
     pub fan_rpm: Vec<FanReading>,
+    #[serde(default)]
+    pub gpu_fan_rpm: Option<u32>,
+    #[serde(default)]
+    pub super_io_chip: Option<String>,
     pub status_note: Option<String>,
 }
 
@@ -200,6 +236,12 @@ pub struct TelemetrySnapshot {
     pub active_profile: FanProfile,
     pub target_duty_pct: Option<u8>,
     pub fan_write_enabled: bool,
+    #[serde(default)]
+    pub board_verified: bool,
+    #[serde(default)]
+    pub super_io_chip: Option<String>,
+    #[serde(default)]
+    pub conflict_apps: Vec<String>,
     pub status_note: Option<String>,
 }
 
@@ -209,6 +251,7 @@ pub enum UiCommand {
     SetProfile(FanProfile),
     UpdateCurve(CurveConfig),
     UpdatePolling(PollingConfig),
+    UpdateUiSettings(UiSettings),
     SetPowerPlan(String),
     RestoreBiosAuto,
     ImportConfigPath(String),
@@ -224,6 +267,10 @@ pub struct UiStateInit {
     pub polling: PollingConfig,
     pub power_plans: Vec<PowerPlanInfo>,
     pub fan_write_enabled: bool,
+    #[serde(default)]
+    pub board_verified: bool,
+    #[serde(default)]
+    pub ui_settings: UiSettings,
     pub log_path: String,
     pub config_path: String,
     pub usb_hid_notes: String,

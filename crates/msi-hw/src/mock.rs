@@ -1,8 +1,8 @@
 //! Mock hardware backend for deterministic safety, scheduler, and UI testing.
 
 use msi_contracts::{
-    BackendKind, ContractError, FanBackend, FanReading, PowerBackend, PowerPlanInfo, SensorBackend,
-    SensorSample,
+    BackendKind, ContractError, FanBackend, FanReading, FanSource, PowerBackend, PowerPlanInfo,
+    SensorBackend, SensorSample,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -185,14 +185,20 @@ impl SensorBackend for MockBackend {
                         label: "CPU_FAN1".to_string(),
                         rpm: 1180,
                         duty_pct: Some(45),
+                        source: FanSource::Motherboard,
+                        verified_pwm: false,
                     },
                     FanReading {
                         channel: 4,
                         label: "SYS_FAN1".to_string(),
                         rpm: 940,
                         duty_pct: Some(40),
+                        source: FanSource::Motherboard,
+                        verified_pwm: false,
                     },
                 ],
+                gpu_fan_rpm: None,
+                super_io_chip: Some("Mock Super I/O".to_string()),
                 status_note: Some("mock normal".to_string()),
             }),
             MockScenario::ThermalOverride => Ok(SensorSample {
@@ -204,14 +210,20 @@ impl SensorBackend for MockBackend {
                         label: "CPU_FAN1".to_string(),
                         rpm: 2100,
                         duty_pct: Some(100),
+                        source: FanSource::Motherboard,
+                        verified_pwm: false,
                     },
                 ],
+                gpu_fan_rpm: None,
+                super_io_chip: Some("Mock Super I/O".to_string()),
                 status_note: Some("mock thermal >= 88C".to_string()),
             }),
             MockScenario::StaleSensor => Ok(SensorSample {
                 cpu_temp_c: None,
                 mobo_temp_c: Some(38.0),
                 fan_rpm: Vec::new(),
+                gpu_fan_rpm: None,
+                super_io_chip: None,
                 status_note: Some("mock stale CPU sensor".to_string()),
             }),
             MockScenario::FailingSensor => Err(ContractError::SensorUnavailable(

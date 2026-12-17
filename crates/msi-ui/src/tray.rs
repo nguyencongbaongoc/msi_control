@@ -441,6 +441,7 @@ mod tests {
                 clock_mhz: Some(300),
                 power_w: Some(15.2),
                 fan_pct: Some(0),
+                fan_rpm: Some(0),
             }),
             active_power_plan: None,
             backend_kind: BackendKind::Hybrid,
@@ -449,6 +450,9 @@ mod tests {
             active_profile: FanProfile::Balanced,
             target_duty_pct: None,
             fan_write_enabled: false,
+            board_verified: false,
+            super_io_chip: None,
+            conflict_apps: vec![],
             status_note: None,
         };
 

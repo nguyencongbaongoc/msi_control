@@ -97,6 +97,7 @@ impl GpuBackend for NvmlGpuBackend {
             clock_mhz,
             power_w,
             fan_pct,
+            fan_rpm: None,
         })
     }
 

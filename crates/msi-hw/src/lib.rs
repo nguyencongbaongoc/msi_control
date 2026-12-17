@@ -22,6 +22,6 @@ pub use power_events::{
 };
 pub use safety::FanSafetyGuard;
 pub use sensors::{
-    probe_pawnio_availability, probe_shared_memory, probe_wmi_sensors, CompositeSensorBackend,
-    PawnIoStatus,
+    dump_raw_hwinfo, probe_pawnio_availability, probe_shared_memory, probe_wmi_sensors,
+    CompositeSensorBackend, PawnIoStatus,
 };

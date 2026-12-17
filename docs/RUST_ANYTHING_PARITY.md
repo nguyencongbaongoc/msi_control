@@ -76,6 +76,8 @@ foreach ($c in @("fan_curve_eval_rs", "fan_curve_codec_rs", "afterburner_cfg_par
 | `fan_curve_codec_rs` | **255 / 255** exact match | **141 fresh + 150 perturbed** match (`seed 232713369`) | All pass (`0` unsafe, `0` warnings) | **Gate passed** |
 | `afterburner_cfg_parser_rs` | **74 / 74** exact match | **20 fresh + 50 perturbed** match (`seed 677804323`) | All pass (`0` unsafe, `0` warnings) | **Gate passed** |
 
+> **Note on `141 fresh + 150 perturbed` (`fan_curve_codec_rs`):** `fan_curve_codec_rs` exports 3 functions (`decode_smartfan_b64`, `validate_curve_points`, `parse_cw_data_json`), so `--held-out-cases 50` budgets ~50 held-out evaluations per exported function (`3 × 50 = 150` perturbed cases; `141` unique fresh generated cases after deduplication). Per `.rust-anything/last-gate.json` (`passed: true`), `failed: 0`, `ill_typed: 0`, and `255 / 255` recorded cases matched (`0` skipped or failed).
+
 ---
 
 ## 4. Integration into `crates/msi-hw`

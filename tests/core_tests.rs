@@ -1,6 +1,6 @@
 use msi_contracts::{
     BackendKind, ContractError, CurveConfig, FanBackend, FanCurvePoint, FanProfile, FanReading,
-    GpuBackend, PollingConfig, PowerBackend, PowerEvent, PowerPlanInfo, SafetyState,
+    FanSource, GpuBackend, PollingConfig, PowerBackend, PowerEvent, PowerPlanInfo, SafetyState,
     SensorBackend, SensorSample, UiCommand,
 };
 use msi_core::{
@@ -78,7 +78,11 @@ impl SensorBackend for MockSensor {
                 label: "CPU_FAN".to_string(),
                 rpm: 1200,
                 duty_pct: Some(45),
+                source: FanSource::Motherboard,
+                verified_pwm: false,
             }],
+            gpu_fan_rpm: None,
+            super_io_chip: None,
             status_note: None,
         })
     }
@@ -398,6 +402,7 @@ fn atomic_toml_roundtrip_and_presets() {
         },
         active_power_plan_guid: Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_string()),
         fan_channel: 1,
+        ..Default::default()
     };
 
     custom.save_to_path(&cfg_path).unwrap();

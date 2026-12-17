@@ -13,10 +13,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const USB_HID_NOTE: &str =
     "0 MSI Mystic Light USB HID devices (VID_1462 / VID_0DB0) detected; RGB out of MVP scope.";
+const MAX_IPC_CLIENTS: usize = 4;
+const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct SharedRuntimeState {
     pub fan_write_enabled: bool,
+    pub board_verified: bool,
     pub power_plans: Vec<msi_contracts::PowerPlanInfo>,
     pub latest_snapshot: Option<TelemetrySnapshot>,
     pub config_path: String,
@@ -38,6 +41,8 @@ impl SharedRuntimeState {
             polling: cfg.polling,
             power_plans: self.power_plans.clone(),
             fan_write_enabled: self.fan_write_enabled,
+            board_verified: self.board_verified,
+            ui_settings: cfg.ui,
             log_path: self.log_path.clone(),
             config_path: self.config_path.clone(),
             usb_hid_notes: USB_HID_NOTE.to_string(),
@@ -157,6 +162,7 @@ fn handle_client(
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
+    let _ = stream.set_read_timeout(Some(IPC_AUTH_TIMEOUT));
     let mut reader = BufReader::new(stream);
 
     // First message must be Auth with matching per-session token.
@@ -174,6 +180,7 @@ fn handle_client(
             return;
         }
     }
+    let _ = reader.get_ref().set_read_timeout(None);
 
     let state_init = match shared.lock() {
         Ok(guard) => guard.build_state_init(),
@@ -182,6 +189,17 @@ fn handle_client(
 
     let (client_tx, client_rx) = unbounded::<IpcServerMessage>();
     if let Ok(mut list) = clients.lock() {
+        if list.len() >= MAX_IPC_CLIENTS {
+            let mut w = writer_stream;
+            let _ = write_ipc_line(
+                &mut w,
+                &IpcServerMessage::Error {
+                    message: "too many concurrent IPC UI clients".to_string(),
+                },
+            );
+            let _ = w.shutdown(Shutdown::Both);
+            return;
+        }
         list.push(client_tx);
     }
 

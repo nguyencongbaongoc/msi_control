@@ -2,7 +2,7 @@ use crate::curve::FanCurve;
 use crate::safety::MIN_SAFETY_FLOOR_PCT;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use msi_contracts::{ContractError, CurveConfig, FanCurvePoint, FanProfile, PollingConfig};
+use msi_contracts::{ContractError, CurveConfig, FanCurvePoint, FanProfile, PollingConfig, UiSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -16,6 +16,7 @@ pub struct AppConfig {
     pub active_profile: FanProfile,
     pub curve: CurveConfig,
     pub polling: PollingConfig,
+    pub ui: UiSettings,
     pub active_power_plan_guid: Option<String>,
     pub fan_channel: u8,
 }
@@ -26,6 +27,7 @@ impl Default for AppConfig {
             active_profile: FanProfile::Balanced,
             curve: preset_curve(FanProfile::Balanced),
             polling: PollingConfig::default(),
+            ui: UiSettings::default(),
             active_power_plan_guid: None,
             fan_channel: 0,
         }

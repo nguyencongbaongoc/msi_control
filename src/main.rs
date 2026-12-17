@@ -12,12 +12,13 @@ use msi_core::{
 };
 use msi_gpu::{NvmlGpuBackend, SystemMonitor};
 use msi_hw::{
-    CompositeSensorBackend, FanSafetyGuard, PowerBroadcastListener, SuperIoFanController,
-    WinPowerPlan,
+    dump_raw_hwinfo, CompositeSensorBackend, FanSafetyGuard, PowerBroadcastListener,
+    SuperIoFanController, WinPowerPlan,
 };
 use msi_ui::{run_egui_window, run_tray_loop, tray_channel};
+use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -143,10 +144,25 @@ fn run_dump_sensors(opts: &CliOptions) -> i32 {
     match serde_json::to_string_pretty(&snapshot) {
         Ok(json) => {
             println!("{json}");
+            let _ = std::io::stdout().flush();
             0
         }
         Err(err) => {
             eprintln!("Failed to serialize telemetry snapshot: {err}");
+            1
+        }
+    }
+}
+
+fn run_dump_raw_hwinfo(out_path: &Path) -> i32 {
+    match dump_raw_hwinfo(out_path) {
+        Ok(summary) => {
+            println!("{summary}");
+            let _ = std::io::stdout().flush();
+            0
+        }
+        Err(err) => {
+            eprintln!("Failed to dump raw HWiNFO SHM: {err}");
             1
         }
     }
@@ -185,8 +201,18 @@ fn run_ui_window_mode() -> i32 {
         eprintln!("Missing {IPC_ADDR_ENV} environment variable for --ui-window");
         return 1;
     };
-    let Ok(token) = std::env::var(IPC_TOKEN_ENV) else {
-        eprintln!("Missing {IPC_TOKEN_ENV} environment variable for --ui-window");
+
+    // Read ephemeral session token from piped stdin first so it never appears in process args or env.
+    let mut stdin_token = String::new();
+    let _ = std::io::BufReader::new(std::io::stdin()).read_line(&mut stdin_token);
+    let token = stdin_token.trim().to_string();
+    let token = if !token.is_empty() {
+        token
+    } else if let Ok(env_tok) = std::env::var(IPC_TOKEN_ENV) {
+        std::env::remove_var(IPC_TOKEN_ENV);
+        env_tok
+    } else {
+        eprintln!("Missing IPC token via stdin or {IPC_TOKEN_ENV} for --ui-window");
         return 1;
     };
 
@@ -248,6 +274,7 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
 
     let shared_state = Arc::new(Mutex::new(SharedRuntimeState {
         fan_write_enabled,
+        board_verified: fan.can_write_verified(),
         power_plans,
         latest_snapshot: None,
         config_path: cfg_path.display().to_string(),
@@ -332,10 +359,13 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
                         match Command::new(exe)
                             .arg("--ui-window")
                             .env(IPC_ADDR_ENV, addr)
-                            .env(IPC_TOKEN_ENV, token)
+                            .stdin(Stdio::piped())
                             .spawn()
                         {
-                            Ok(child) => {
+                            Ok(mut child) => {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    let _ = writeln!(stdin, "{token}");
+                                }
                                 *guard = Some(child);
                                 let _ = cmd_tx_for_open.send(UiCommand::SetUiVisible(true));
                             }
@@ -456,12 +486,18 @@ fn main() -> std::process::ExitCode {
         RunMode::Help => {
             attach_parent_console_if_needed();
             print!("{}", help_text());
+            let _ = std::io::stdout().flush();
             0
         }
         RunMode::DumpSensors => {
             attach_parent_console_if_needed();
             let _log_guard = init_logging();
             run_dump_sensors(&opts)
+        }
+        RunMode::DumpRawHwinfo(path) => {
+            attach_parent_console_if_needed();
+            let _log_guard = init_logging();
+            run_dump_raw_hwinfo(path)
         }
         RunMode::ImportConfig(path) => {
             attach_parent_console_if_needed();

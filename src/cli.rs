@@ -6,6 +6,7 @@ use std::str::FromStr;
 pub enum RunMode {
     Help,
     DumpSensors,
+    DumpRawHwinfo(PathBuf),
     ImportConfig(PathBuf),
     UiWindow,
     HeadlessBench,
@@ -55,6 +56,12 @@ where
             "--dump-sensors" => {
                 opts.mode = RunMode::DumpSensors;
             }
+            "--dump-raw-hwinfo" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--dump-raw-hwinfo requires an output file path outside the git repo".to_string())?;
+                opts.mode = RunMode::DumpRawHwinfo(PathBuf::from(path));
+            }
             "--headless-bench" => {
                 opts.mode = RunMode::HeadlessBench;
             }
@@ -96,6 +103,7 @@ pub fn help_text() -> &'static str {
         "  --dry-run                              Force Read-Only mode (default: true)\n",
         "  --enable-fan-write                     Unlock PWM writes ONLY if verified board backend is active\n",
         "  --dump-sensors                         Read 1 live telemetry snapshot as JSON and exit\n",
+        "  --dump-raw-hwinfo <path>               Dump raw HWiNFO SHM groups/elements to an outside-repo file\n",
         "  --import-config <path>                 Import legacy fan curve/config into %APPDATA%\\msi_lite\\config.toml\n",
         "  --profile <silent|balanced|gaming|bios-auto>  Apply profile on startup\n",
         "  --headless-bench                       Run Tray polling loop without UI for scripts/bench.ps1\n",
