@@ -1,0 +1,10 @@
+[package]
+name = "msi-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msi-contracts.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
