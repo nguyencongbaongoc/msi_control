@@ -63,7 +63,7 @@ fn decode_b64_strict(input: &str) -> Result<Vec<u8>, ContractError> {
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let mut padding_seen = false;
 
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         if padding_seen {
             return Err(ContractError::InvalidConfig(
                 "invalid base64: data after padding".to_string(),

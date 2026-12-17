@@ -137,7 +137,7 @@ mod win_impl {
         }
         let u16_len = (size as usize) / 2;
         let mut wide = Vec::with_capacity(u16_len);
-        for chunk in buf[..u16_len * 2].chunks_exact(2) {
+        for chunk in buf[..u16_len * 2].as_chunks::<2>().0 {
             let val = u16::from_le_bytes([chunk[0], chunk[1]]);
             if val == 0 {
                 break;

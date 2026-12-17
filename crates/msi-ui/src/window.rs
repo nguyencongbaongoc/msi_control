@@ -575,11 +575,11 @@ impl MsiLiteWindowApp {
                 ui.separator();
                 let mut remove_idx: Option<usize> = None;
                 let count = self.draft_curve.points.len();
-                for idx in 0..count {
+                for (idx, pt) in self.draft_curve.points.iter_mut().enumerate().take(count) {
                     ui.horizontal(|ui| {
                         ui.label(format!("#{}:", idx + 1));
-                        let mut temp = self.draft_curve.points[idx].temp_c;
-                        let mut duty = self.draft_curve.points[idx].duty_pct as f32;
+                        let mut temp = pt.temp_c;
+                        let mut duty = pt.duty_pct as f32;
                         if ui
                             .add(
                                 egui::DragValue::new(&mut temp)
@@ -589,7 +589,7 @@ impl MsiLiteWindowApp {
                             )
                             .changed()
                         {
-                            self.draft_curve.points[idx].temp_c = temp.round();
+                            pt.temp_c = temp.round();
                         }
                         if ui
                             .add(
@@ -600,7 +600,7 @@ impl MsiLiteWindowApp {
                             )
                             .changed()
                         {
-                            self.draft_curve.points[idx].duty_pct =
+                            pt.duty_pct =
                                 (duty.round() as u8).clamp(safety_floor, 100);
                         }
                         if count > 2 && ui.small_button("✕").clicked() {
