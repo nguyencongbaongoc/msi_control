@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 msi-contracts.workspace = true
 tracing.workspace = true
+nvml-wrapper = "0.13"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
