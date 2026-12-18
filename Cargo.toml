@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/msi-contracts",
+    "crates/msi-hw",
+    "crates/msi-gpu",
+    "crates/msi-core",
+    "crates/msi-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+msi-contracts = { path = "crates/msi-contracts" }
+msi-hw = { path = "crates/msi-hw" }
+msi-gpu = { path = "crates/msi-gpu" }
+msi-core = { path = "crates/msi-core" }
+msi-ui = { path = "crates/msi-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[package]
+name = "msi_lite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msi-contracts.workspace = true
+msi-hw.workspace = true
+msi-gpu.workspace = true
+msi-core.workspace = true
+msi-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tracing-appender = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"

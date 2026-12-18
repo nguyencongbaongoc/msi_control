@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.lib
+*.exp
+
+# Logs, local configs, drivers, sensitive dumps
+*.log
+*.sys
+*.bin
+*.amx
+captures/
+config.local.toml
+*.dmp
+*.raw
+recon_raw*
+.env
+.env.*
+*.key
+*.pem
+
+# rust-anything temporary / bridge scratch artifacts
+rust-anything-work/
+**/rust-anything-work/
+.rust-anything/

@@ -1,0 +1,28 @@
+[package]
+name = "msi-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+msi-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+png = "0.18"
+tray-icon = { version = "0.28", default-features = false }
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "system_fonts",
+    "clipboard",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
