@@ -95,3 +95,40 @@ From `PawnIO/include/pawnio_um.h` and `PawnIOLib/PawnIOLib.cpp` (`k_device_type 
 2. Query version (optional): `IOCTL_PIO_VERSION` (`CTL_CODE(41394, 0x861, 0, 0)`), `4`-byte `ULONG` out.
 3. Load signed `.amx` module binary: `IOCTL_PIO_LOAD_BINARY` (`CTL_CODE(41394, 0x821, 0, 0)`), raw signed `.amx` bytes in.
 4. Execute module function: `IOCTL_PIO_EXECUTE_FN` (`CTL_CODE(41394, 0x841, 0, 0)`), input buffer = `[32-byte null-padded ASCII fn_name][u64 args...]`, output buffer = `[u64 results...]`.
+
+---
+
+## 6. Wave 3C Live Hardware Verification (`PawnIO 2.2.0` + `NCT6687D`)
+
+### 6.1 Signed `PawnIO 2.2.0` Installation & Security Invariants
+- **Installer Authenticode:** `PawnIO_setup.exe` (`2.2.0`) verified `Status = Valid` (`CN=namazso.eu`, issuer `GLOBALTRUST 2015 CODESIGNING 1`, valid through `2027-05-08`).
+- **Signed Module (`PawnIO.Modules 0.2.12`):** `LpcIO.bin` (`18,076` bytes) extracted outside Git to `%PROGRAMDATA%\msi_lite\modules\LpcIO.bin`.
+- **Windows Security Unchanged:** `VulnerableDriverBlocklistEnable = 1` and `VirtualizationBasedSecurityStatus = 2` (VBS / HVCI) remained fully enabled; `PawnIO` service status `Running`.
+- **Non-Admin Handling:** Default device ACL is `SYSTEM` / `Administrators` (`SY`/`BA`). When launched without elevation, `CompositeSensorBackend` catches `ERROR_ACCESS_DENIED` cleanly and degrades to `SharedMemory` / `Hybrid` (`NVML` + `sysinfo`) without crashing.
+
+### 6.2 Upstream Register Reference & Bus Synchronization
+- **Reference Sources:** `LibreHardwareMonitor` (`Nct677X.cs`, `LpcIO.cs`, `RawSuperIoRegister.cs`) + `namazso/PawnIO.Modules` (`LpcIO.p`).
+- **Discovered LPC Slot & EC Space BAR:** Slot `1` (`0x4E/0x4F`), Chip ID **`0xD592`** (`Nuvoton NCT6687D`), LDN `0x0B` EC Space BAR **`0x0A20`** (`Bank/Page = 0x0A24`, `Index = 0x0A25`, `Data = 0x0A26`).
+- **Per-Byte EC Page Release:** Every single EC Space byte read/write acquires `Global\Access_ISABUS.HTP.Method` (500 ms timeout, RAII `Drop` release, never held across `sleep`), waits `0x0A24 == 0xFF`, performs the byte op, and resets `0x0A24 = 0xFF`.
+
+### 6.3 60-Second Read Stability (`--pawnio-read-test 60`, HWiNFO64 Co-Verification)
+- **Result:** `120 / 120` samples succeeded (`errors = 0`, `0` stale ticks).
+- **Temperatures Observed (`NCT6687D`):** `CPU = 60.5–67.0 °C`, `System = 50.0 °C`, `MOS = 55.0 °C`, `PCH = 58.0 °C`, `Socket = 54.5 °C` (matching HWiNFO64 `group[7]`).
+- **All 8 Motherboard Fan Headers (`0x140..0x14E` / `0x160..0x167`):**
+  - `ch0 CPU_FAN1`: **`2395–3217 RPM`** (`71–100%`, active physical fan — **verified**)
+  - `ch1 PUMP_FAN1`: `0 RPM` (unpopulated — locked `Read-Only`)
+  - `ch2..ch7 SYS_FAN1..SYS_FAN6`: `0 RPM` (unpopulated — locked `Read-Only`)
+
+### 6.4 Writer Conflict Guard, PWM Probe & Fail-Safe
+- **Conflict Refusal (`--pwm-channel-probe` while MSI Center active):** Refused with exit code `1` (`cc_engine_x64.exe, msi_central_service.exe`).
+- **Live PWM Probe (`--pwm-channel-probe`, MSI Center services cleanly stopped, `ch0 CPU_FAN1`):**
+  - Baseline (BIOS SmartFan): `3208 RPM (100%)`
+  - `45%` (`0x73`): **`1796 RPM`** (`0xA00 = 0x41`, `0x160 = 0x73`)
+  - `65%` (`0xA6`): **`2316 RPM`** (`0xA00 = 0x41`, `0x160 = 0xA6`)
+  - `80%` (`0xCC`): **`2690 RPM`** (`0xA00 = 0x41`, `0x160 = 0xCC`)
+  - Restored BIOS Auto: **`2526 RPM (73%)`**
+  - `ch1..ch7`: `0 RPM` at baseline → skipped and permanently locked `Read-Only`.
+- **Fail-Safe & Reconnect Probe (`--pwm-failsafe-probe`):**
+  - Baseline `3217 RPM (100%)` → Manual `75%`: `2494 RPM (75%)` (`0xA00 = 0x41`) → `FanSafetyGuard::Drop` restore: `0xA00 = 0x40` (Manual bit cleared, BIOS SmartFan active) → `Nct6687dDriver::reconnect()` returned `true`.
+- **Sleep / Wake Status:** `WM_POWERBROADCAST` (`PBT_APMSUSPEND` restore + `PBT_APMRESUMEAUTOMATIC`/`PBT_APMRESUMESUSPEND` `WakeGrace`) verified via automated `PowerBroadcastListener` tests plus live `Nct6687dDriver::reconnect()`. Physical host Sleep/Resume cycle remains for final manual user confirmation before merging PR #1.
+- **Final Verdict:** `verified_board = true` strictly gated on SMBIOS `MS-7D20` + Chip ID `0xD592` + `ch0 (CPU_FAN1)` channel mask (`[true, false, false, false, false, false, false, false]`) + zero active conflicting fan writers, with `--dry-run = true` still enforced as the default startup mode.

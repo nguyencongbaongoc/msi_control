@@ -10,6 +10,9 @@
 # Logs, local configs, drivers, sensitive dumps
 *.log
 *.sys
+*.bin
+*.amx
+captures/
 config.local.toml
 *.dmp
 *.raw

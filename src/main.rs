@@ -12,10 +12,12 @@ use msi_core::{
 };
 use msi_gpu::{NvmlGpuBackend, SystemMonitor};
 use msi_hw::{
-    dump_raw_hwinfo, CompositeSensorBackend, FanSafetyGuard, PowerBroadcastListener,
+    detect_conflicting_fan_writers, dump_raw_hwinfo, is_current_process_admin,
+    probe_pawnio_availability, run_pawnio_read_stability, run_pwm_channel_probe,
+    CompositeSensorBackend, FanSafetyGuard, Nct6687dDriver, PowerBroadcastListener,
     SuperIoFanController, WinPowerPlan,
 };
-use msi_ui::{run_egui_window, run_tray_loop, tray_channel};
+use msi_ui::{run_egui_capture, run_egui_window, run_tray_loop, tray_channel};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -120,27 +122,63 @@ fn load_config_with_override(opts: &CliOptions) -> (AppConfig, std::path::PathBu
     (cfg, cfg_path)
 }
 
-fn build_fan_controller(opts: &CliOptions) -> Arc<SuperIoFanController> {
-    // Verified Super I/O write support requires explicit board verification (never enabled in Wave 0-2).
-    let fan = Arc::new(SuperIoFanController::new(opts.dry_run, false));
+/// Verified active motherboard fan channels on MSI B560M-A PRO (MS-7D20 rev 1.0, NCT6687D):
+/// ch0 (`CPU_FAN1`) passed monotonic 45/65/80% + BIOS Auto restore verification; ch1..ch7 stay Read-Only.
+const MS7D20_VERIFIED_CHANNELS: [bool; 8] = [true, false, false, false, false, false, false, false];
+
+fn build_backends(opts: &CliOptions) -> (CompositeSensorBackend, Arc<SuperIoFanController>) {
+    let sensor = CompositeSensorBackend::new();
+    let conflicts = detect_conflicting_fan_writers();
+    let fan = match sensor.pawnio_driver() {
+        Some(drv) => {
+            let mut board_ok = false;
+            if let Ok(mut guard) = drv.lock() {
+                if guard.is_verified() {
+                    guard.set_verified_channels(MS7D20_VERIFIED_CHANNELS);
+                    board_ok = true;
+                }
+            }
+            let verified_board = board_ok && conflicts.is_empty();
+            if opts.enable_fan_write && !conflicts.is_empty() {
+                tracing::warn!(
+                    conflicts = ?conflicts,
+                    "Requested --enable-fan-write, but conflicting fan writers are active; staying safely in Read-Only mode"
+                );
+            }
+            Arc::new(SuperIoFanController::with_pawnio_verified(
+                opts.dry_run,
+                verified_board,
+                Arc::clone(drv),
+            ))
+        }
+        None => Arc::new(SuperIoFanController::new(opts.dry_run, false)),
+    };
     if opts.enable_fan_write && !fan.can_write_verified() {
         tracing::warn!(
-            "Requested --enable-fan-write, but no verified B560M-A PRO write driver is active; staying safely in Read-Only mode"
+            "Requested --enable-fan-write, but verified PawnIO NCT6687D backend is unavailable; staying safely in Read-Only mode"
         );
     }
-    fan
+    (sensor, fan)
+}
+
+fn enrich_snapshot_host_flags(snap: &mut msi_contracts::TelemetrySnapshot, check_conflicts: bool) {
+    snap.is_admin = is_current_process_admin();
+    snap.pawnio_ready = probe_pawnio_availability().device_accessible;
+    if check_conflicts {
+        snap.conflict_apps = detect_conflicting_fan_writers();
+    }
 }
 
 fn run_dump_sensors(opts: &CliOptions) -> i32 {
     let (cfg, _) = load_config_with_override(opts);
-    let mut sensor = CompositeSensorBackend::new();
+    let (mut sensor, fan) = build_backends(opts);
     let mut gpu = NvmlGpuBackend::new();
     let power = WinPowerPlan::new();
-    let fan = build_fan_controller(opts);
     let mut sys = SystemMonitor::new();
     let mut sampler = move || sys.sample();
 
-    let snapshot = collect_once(&mut sensor, &mut gpu, &power, fan.as_ref(), &mut sampler, &cfg);
+    let mut snapshot = collect_once(&mut sensor, &mut gpu, &power, fan.as_ref(), &mut sampler, &cfg);
+    enrich_snapshot_host_flags(&mut snapshot, true);
     match serde_json::to_string_pretty(&snapshot) {
         Ok(json) => {
             println!("{json}");
@@ -149,6 +187,151 @@ fn run_dump_sensors(opts: &CliOptions) -> i32 {
         }
         Err(err) => {
             eprintln!("Failed to serialize telemetry snapshot: {err}");
+            1
+        }
+    }
+}
+
+fn run_pawnio_read_test_cmd(secs: u64) -> i32 {
+    match run_pawnio_read_stability(secs) {
+        Ok(summary) => {
+            println!("{summary}");
+            let _ = std::io::stdout().flush();
+            0
+        }
+        Err(err) => {
+            eprintln!("PawnIO read stability test failed: {err}");
+            1
+        }
+    }
+}
+
+fn run_pwm_channel_probe_cmd() -> i32 {
+    let conflicts = detect_conflicting_fan_writers();
+    if !conflicts.is_empty() {
+        eprintln!(
+            "Refusing --pwm-channel-probe while conflicting fan controllers are running: {}",
+            conflicts.join(", ")
+        );
+        return 1;
+    }
+
+    let mut drv = match Nct6687dDriver::open() {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("Failed to open Nct6687dDriver via PawnIO: {err}");
+            return 1;
+        }
+    };
+
+    match run_pwm_channel_probe(&mut drv) {
+        Ok(report) => {
+            println!("{report}");
+            let _ = std::io::stdout().flush();
+            0
+        }
+        Err(err) => {
+            eprintln!("PWM channel probe failed (BIOS Auto restore attempted): {err}");
+            1
+        }
+    }
+}
+
+fn run_pwm_failsafe_probe_cmd() -> i32 {
+    let conflicts = detect_conflicting_fan_writers();
+    if !conflicts.is_empty() {
+        eprintln!(
+            "Refusing --pwm-failsafe-probe while conflicting fan controllers are running: {}",
+            conflicts.join(", ")
+        );
+        return 1;
+    }
+
+    let drv = match Nct6687dDriver::open() {
+        Ok(mut d) => {
+            d.set_verified_channels(MS7D20_VERIFIED_CHANNELS);
+            Arc::new(Mutex::new(d))
+        }
+        Err(err) => {
+            eprintln!("Failed to open Nct6687dDriver via PawnIO: {err}");
+            return 1;
+        }
+    };
+
+    let fan = Arc::new(SuperIoFanController::with_pawnio_verified(
+        false,
+        true,
+        Arc::clone(&drv),
+    ));
+    let fan_dyn: Arc<dyn FanBackend> = fan.clone();
+    let guard = FanSafetyGuard::new(fan_dyn);
+
+    let before = drv
+        .lock()
+        .ok()
+        .and_then(|mut d| d.read_sensors().ok())
+        .and_then(|s| s.fan_rpm.into_iter().next());
+
+    if let Err(err) = fan.apply_pwm(0, 75) {
+        eprintln!("Failed to apply 75% manual PWM on ch0: {err}");
+        return 1;
+    }
+    std::thread::sleep(Duration::from_secs(5));
+
+    let at_75 = drv
+        .lock()
+        .ok()
+        .and_then(|mut d| d.read_sensors().ok())
+        .and_then(|s| s.fan_rpm.into_iter().next());
+    let mode_at_75 = drv
+        .lock()
+        .ok()
+        .and_then(|mut d| d.read_ec_byte(0xA00).ok())
+        .unwrap_or(0xFF);
+
+    // Exercise FanSafetyGuard Drop + reconnect() path cleanly.
+    drop(guard);
+    std::thread::sleep(Duration::from_secs(5));
+
+    let after_restore = drv
+        .lock()
+        .ok()
+        .and_then(|mut d| d.read_sensors().ok())
+        .and_then(|s| s.fan_rpm.into_iter().next());
+    let mode_restored = drv
+        .lock()
+        .ok()
+        .and_then(|mut d| d.read_ec_byte(0xA00).ok())
+        .unwrap_or(0xFF);
+    let reconnect_ok = drv
+        .lock()
+        .map(|mut d| d.reconnect().is_ok())
+        .unwrap_or(false);
+
+    println!(
+        "Fail-Safe & Reconnect Probe (ch0 CPU_FAN1):\n  baseline: {:?}\n  manual 75%: {:?} (0xA00=0x{mode_at_75:02X})\n  after FanSafetyGuard Drop restore: {:?} (0xA00=0x{mode_restored:02X})\n  PawnIO reconnect() check: {}",
+        before.map(|f| (f.rpm, f.duty_pct)),
+        at_75.map(|f| (f.rpm, f.duty_pct)),
+        after_restore.map(|f| (f.rpm, f.duty_pct)),
+        reconnect_ok
+    );
+    let _ = std::io::stdout().flush();
+    if (mode_restored & 0x01) == 0 && reconnect_ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn run_ui_capture_cmd(dir: &Path) -> i32 {
+    match run_egui_capture(dir) {
+        Ok(()) => {
+            println!("UI screenshots saved to {}", dir.display());
+            let _ = std::io::stdout().flush();
+            0
+        }
+        Err(err) => {
+            eprintln!("UI capture failed: {err}");
             1
         }
     }
@@ -239,7 +422,7 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
     };
 
     let (app_config, cfg_path) = load_config_with_override(opts);
-    let fan = build_fan_controller(opts);
+    let (sensor_backend, fan) = build_backends(opts);
     let fan_dyn: Arc<dyn FanBackend> = fan.clone();
     let safety_guard = Arc::new(FanSafetyGuard::new(Arc::clone(&fan_dyn)));
     let power_backend = WinPowerPlan::new();
@@ -251,7 +434,7 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
 
     let mut sys = SystemMonitor::new();
     let sched_cfg = SchedulerConfig {
-        sensor: Box::new(CompositeSensorBackend::new()),
+        sensor: Box::new(sensor_backend),
         gpu: Box::new(NvmlGpuBackend::new()),
         fan: Box::new(FanArcBridge(Arc::clone(&fan_dyn))),
         power: Box::new(WinPowerPlan::new()),
@@ -297,18 +480,26 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
     let bridge_stop_c = Arc::clone(&bridge_stop);
     let snapshot_rx = scheduler.snapshot_rx.clone();
     let shared_for_bridge = Arc::clone(&shared_state);
-    let ipc_tx_snap = ipc_server.as_ref().map(|s| s.addr.clone());
-    let _ = ipc_tx_snap;
+    let is_admin_cached = is_current_process_admin();
+    let pawnio_ready_cached = probe_pawnio_availability().device_accessible;
+    let mut cached_conflicts = detect_conflicting_fan_writers();
+    let mut conflict_tick = 0u32;
 
     // Fan out snapshots from TelemetryScheduler to SharedRuntimeState, Tray tooltip, and IPC clients.
-    // Note: keep references clean by forwarding through a tiny helper channel or calling broadcast directly.
     let (ipc_forward_tx, ipc_forward_rx) = msi_core::crossbeam_channel::bounded::<msi_contracts::TelemetrySnapshot>(4);
     let bridge_thread = std::thread::Builder::new()
         .name("msi-snapshot-bridge".to_string())
         .spawn(move || {
             while !bridge_stop_c.load(Ordering::Acquire) {
                 match snapshot_rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(snap) => {
+                    Ok(mut snap) => {
+                        if conflict_tick.is_multiple_of(4) {
+                            cached_conflicts = detect_conflicting_fan_writers();
+                        }
+                        conflict_tick = conflict_tick.wrapping_add(1);
+                        snap.is_admin = is_admin_cached;
+                        snap.pawnio_ready = pawnio_ready_cached;
+                        snap.conflict_apps = cached_conflicts.clone();
                         if let Ok(mut guard) = shared_for_bridge.lock() {
                             guard.latest_snapshot = Some(snap.clone());
                         }
@@ -377,6 +568,10 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
                 }
             }
         });
+
+        if opts.open_ui_on_start {
+            on_open_dashboard();
+        }
 
         let on_command = Box::new(move |cmd: UiCommand| {
             let is_shutdown = matches!(cmd, UiCommand::Shutdown);
@@ -498,6 +693,26 @@ fn main() -> std::process::ExitCode {
             attach_parent_console_if_needed();
             let _log_guard = init_logging();
             run_dump_raw_hwinfo(path)
+        }
+        RunMode::PawnioReadTest(secs) => {
+            attach_parent_console_if_needed();
+            let _log_guard = init_logging();
+            run_pawnio_read_test_cmd(*secs)
+        }
+        RunMode::PwmChannelProbe => {
+            attach_parent_console_if_needed();
+            let _log_guard = init_logging();
+            run_pwm_channel_probe_cmd()
+        }
+        RunMode::PwmFailsafeProbe => {
+            attach_parent_console_if_needed();
+            let _log_guard = init_logging();
+            run_pwm_failsafe_probe_cmd()
+        }
+        RunMode::UiCapture(dir) => {
+            attach_parent_console_if_needed();
+            let _log_guard = init_logging();
+            run_ui_capture_cmd(dir)
         }
         RunMode::ImportConfig(path) => {
             attach_parent_console_if_needed();

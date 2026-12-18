@@ -35,6 +35,11 @@ impl SharedRuntimeState {
             .map(|s| s.active_profile)
             .unwrap_or(cfg.active_profile);
 
+        let super_io_chip = self
+            .latest_snapshot
+            .as_ref()
+            .and_then(|s| s.super_io_chip.clone());
+
         UiStateInit {
             active_profile,
             curve: cfg.curve,
@@ -42,6 +47,7 @@ impl SharedRuntimeState {
             power_plans: self.power_plans.clone(),
             fan_write_enabled: self.fan_write_enabled,
             board_verified: self.board_verified,
+            super_io_chip,
             ui_settings: cfg.ui,
             log_path: self.log_path.clone(),
             config_path: self.config_path.clone(),

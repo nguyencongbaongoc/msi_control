@@ -242,6 +242,10 @@ pub struct TelemetrySnapshot {
     pub super_io_chip: Option<String>,
     #[serde(default)]
     pub conflict_apps: Vec<String>,
+    #[serde(default)]
+    pub pawnio_ready: bool,
+    #[serde(default)]
+    pub is_admin: bool,
     pub status_note: Option<String>,
 }
 
@@ -269,6 +273,8 @@ pub struct UiStateInit {
     pub fan_write_enabled: bool,
     #[serde(default)]
     pub board_verified: bool,
+    #[serde(default)]
+    pub super_io_chip: Option<String>,
     #[serde(default)]
     pub ui_settings: UiSettings,
     pub log_path: String,

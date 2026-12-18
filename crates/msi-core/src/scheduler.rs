@@ -501,6 +501,8 @@ impl TelemetryScheduler {
             board_verified,
             super_io_chip: sample.super_io_chip,
             conflict_apps: Vec::new(),
+            pawnio_ready: false,
+            is_admin: false,
             status_note,
         }
     }
@@ -570,6 +572,8 @@ pub fn collect_once(
         board_verified,
         super_io_chip: sample.super_io_chip,
         conflict_apps: Vec::new(),
+        pawnio_ready: false,
+        is_admin: false,
         status_note: sample.status_note.or(sensor_err_note),
     }
 }

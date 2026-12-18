@@ -26,31 +26,32 @@ Launch `msi_lite` in default read-only mode alongside **HWiNFO64** (with Shared 
 
 ## 2. Windows Security & Driver Integrity Check
 
-- [ ] `VulnerableDriverBlocklistEnable = 1` remains **enabled** (never disable Windows Vulnerable Driver Blocklist, HVCI, or Defender).
-- [ ] No blocked legacy driver (`WinRing0*.sys`, `RTCore64.sys`) is present or loaded.
-- [ ] If using a Tier 3 kernel sensor/PWM bridge in the future, only a **Microsoft-attestation-signed `PawnIO`** module explicitly validated for **MS-7D20** Super I/O registers is permitted.
-- [ ] `msi_lite` does not spawn child processes (`powershell`, `wmic`, `nvidia-smi`) during polling loops.
+- [x] `VulnerableDriverBlocklistEnable = 1` remains **enabled** (never disable Windows Vulnerable Driver Blocklist, HVCI, or Defender).
+- [x] `VBS = 2` (HVCI) remains **running**.
+- [x] No blocked legacy driver (`WinRing0*.sys`, `RTCore64.sys`) is present or loaded.
+- [x] Signed `PawnIO 2.2.0` (`Valid` Authenticode, `CN=namazso.eu`) + `LpcIO.bin` (`0.2.12`) verified for `MS-7D20` (`NCT6687D 0xD592`, `ch0 CPU_FAN1` only; `ch1..ch7` locked Read-Only).
+- [x] `msi_lite` does not spawn child processes (`powershell`, `wmic`, `nvidia-smi`) during polling loops.
 
 ---
 
-## 3. Failsafe & Lifecycle Verification (`tests/safety_tests.rs`)
+## 3. Failsafe & Lifecycle Verification (`tests/safety_tests.rs` & Live Wave 3C)
 
-Verify all automated safety checks pass before testing on live hardware:
+Verify all automated and live safety checks before unattended `--enable-fan-write`:
 
-- [ ] **Drop Restore:** Exiting `msi_lite` cleanly invokes `restore_bios_auto()` via `FanSafetyGuard::Drop`.
-- [ ] **Console/OS Signal Restore:** `Ctrl+C`, console close, logoff, and OS shutdown invoke `restore_bios_auto()` via `SetConsoleCtrlHandler`.
-- [ ] **Panic Hook Restore:** Any unexpected panic invokes `restore_bios_auto()` idempotently before unwinding.
-- [ ] **Sleep / Suspend Restore:** `WM_POWERBROADCAST` (`PBT_APMSUSPEND`) triggers `restore_bios_auto()` **before** the system enters Sleep.
-- [ ] **Wake Grace Window:** On `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`, `stale_ticks` resets and `WakeGrace` avoids false stale-sensor panic while sensors reconnect.
-- [ ] **Thermal Override:** `cpu_temp_c >= 88.0 °C` immediately forces `100%` duty regardless of `WakeGrace` or custom curve settings.
-- [ ] **Minimum Duty Floor:** No curve or manual override can command `< 25%` duty (`safety_floor_pct >= 25`).
+- [x] **Drop Restore:** Exiting `msi_lite` cleanly invokes `restore_bios_auto()` via `FanSafetyGuard::Drop` (verified in `safety_tests.rs` and live `--pwm-failsafe-probe`: `0xA00` `0x41 -> 0x40`).
+- [x] **Console/OS Signal Restore:** `Ctrl+C`, console close, logoff, and OS shutdown invoke `restore_bios_auto()` via `SetConsoleCtrlHandler`.
+- [x] **Panic Hook Restore:** Any unexpected panic invokes `restore_bios_auto()` idempotently before unwinding.
+- [x] **Conflicting Writer Lock:** `--enable-fan-write` automatically refuses writes and drops to Read-Only whenever `MSI_Central_Service`, `CC_Engine_x64`, `FanControl`, or similar writers are detected.
+- [x] **Sleep / Suspend Restore:** `WM_POWERBROADCAST` (`PBT_APMSUSPEND`) triggers `restore_bios_auto()` **before** the system enters Sleep (verified in `safety_tests.rs` + live `PawnIO::reconnect()`).
+- [x] **Wake Grace Window:** On `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`, `stale_ticks` resets and `WakeGrace` avoids false stale-sensor panic while sensors reconnect.
+- [x] **Thermal Override:** `cpu_temp_c >= 88.0 °C` immediately forces `100%` duty regardless of `WakeGrace` or custom curve settings.
+- [x] **Minimum Duty Floor:** No curve or manual override can command `< 25%` duty (`safety_floor_pct >= 25`).
 
 ---
 
-## 4. Controlled Live Burn-In Procedure (Only After Steps 1–3 Pass)
+## 4. Final User Pre-Merge Physical Check
 
 1. Confirm BIOS fan curves in UEFI Setup are already configured to a safe baseline (so `restore_bios_auto()` immediately returns fans to safe cooling).
-2. Close conflicting fan controllers (do not run two fan writers simultaneously on the same Super I/O chip).
-3. Test `--enable-fan-write` with a single gentle step (`50% -> 60%`) while watching live HWiNFO64 RPMs respond monotonically.
-4. Trigger a clean exit, a `Ctrl+C`, and a Sleep/Resume cycle; confirm in HWiNFO64 that fan control immediately reverts to BIOS automatic duty on every exit/suspend event.
-5. Only after all 4 checks pass with zero anomalies should `msi_lite` be used for unattended fan control.
+2. Ensure `MSI_Central_Service` / `CC_Engine_x64` are stopped before passing `--enable-fan-write` (never run two fan writers simultaneously on `NCT6687D`).
+3. Perform 1 physical Windows Sleep -> Wake cycle while `msi_lite` is running in Tray to visually confirm `WakeGrace` (5 s) and smooth resume on your local machine.
+4. Keep `--dry-run` (default) whenever MSI Center or another fan controller is running.

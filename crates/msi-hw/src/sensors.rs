@@ -1,12 +1,14 @@
 //! Read-only Windows hardware sensor probes and `CompositeSensorBackend`.
 //!
 //! Tiered probe order:
-//! 1. Tier 2 Shared Memory (`Global\HWiNFO_SENS_SM2`, `MAHMSharedMemory`) via read-only `OpenFileMappingW`.
-//! 2. Tier 3 WMI (`root\LibreHardwareMonitor`, `root\OpenHardwareMonitor`, `root\WMI`) via Win32 COM (`IWbemLocator`).
-//! 3. Tier 3 PawnIO availability check (read-only SCM / registry / directory probe).
-//! 4. Graceful degradation to `BackendKind::Hybrid` (zero-crash on driverless hosts or CI).
+//! 1. Tier 1 PawnIO (`\\.\PawnIO` + signed `LpcIO.bin` -> Nuvoton NCT6687D EC Space, if accessible & DMI/ChipID verified).
+//! 2. Tier 2 Shared Memory (`Global\HWiNFO_SENS_SM2`, `MAHMSharedMemory`) via read-only `OpenFileMappingW`.
+//! 3. Tier 3 WMI (`root\LibreHardwareMonitor`, `root\OpenHardwareMonitor`, `root\WMI`) via Win32 COM (`IWbemLocator`).
+//! 4. Graceful degradation to `BackendKind::Hybrid` (zero-crash on non-admin, driverless hosts, or CI).
 
+use crate::pawnio::Nct6687dDriver;
 use msi_contracts::{BackendKind, ContractError, FanReading, FanSource, SensorBackend, SensorSample};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Read-only status of the optional signed `PawnIO` driver on Windows.
@@ -1264,13 +1266,15 @@ pub fn probe_wmi_sensors() -> Option<SensorSample> {
     }
 }
 
-/// Tiered sensor backend: Shared Memory -> WMI -> PawnIO availability -> `BackendKind::Hybrid`.
+/// Tiered sensor backend: PawnIO -> Shared Memory -> WMI -> `BackendKind::Hybrid`.
 #[derive(Debug)]
 pub struct CompositeSensorBackend {
     active_kind: BackendKind,
     last_probe_attempt: Option<Instant>,
     probe_cooldown: Duration,
     pawnio_status: PawnIoStatus,
+    pawnio_driver: Option<Arc<Mutex<Nct6687dDriver>>>,
+    pawnio_init_note: Option<String>,
 }
 
 impl Default for CompositeSensorBackend {
@@ -1282,16 +1286,70 @@ impl Default for CompositeSensorBackend {
 impl CompositeSensorBackend {
     pub fn new() -> Self {
         let pawnio_status = probe_pawnio_availability();
+        let (pawnio_driver, pawnio_init_note, active_kind) = if pawnio_status.device_accessible {
+            match Nct6687dDriver::open() {
+                Ok(drv) if drv.is_verified() => (
+                    Some(Arc::new(Mutex::new(drv))),
+                    None,
+                    BackendKind::PawnIo,
+                ),
+                Ok(drv) => (
+                    None,
+                    Some(format!(
+                        "PawnIO chip 0x{:04X} / board '{}' unverified; falling back",
+                        drv.chip_id(),
+                        drv.dmi().product
+                    )),
+                    BackendKind::Hybrid,
+                ),
+                Err(err) => (None, Some(err.to_string()), BackendKind::Hybrid),
+            }
+        } else {
+            (None, None, BackendKind::Hybrid)
+        };
+
         Self {
-            active_kind: BackendKind::Hybrid,
+            active_kind,
             last_probe_attempt: None,
             probe_cooldown: Duration::from_secs(10),
             pawnio_status,
+            pawnio_driver,
+            pawnio_init_note,
+        }
+    }
+
+    /// Creates a `CompositeSensorBackend` sharing an already-opened `Nct6687dDriver`.
+    pub fn with_shared_pawnio(driver: Arc<Mutex<Nct6687dDriver>>) -> Self {
+        let pawnio_status = probe_pawnio_availability();
+        let verified = driver.lock().map(|d| d.is_verified()).unwrap_or(false);
+        Self {
+            active_kind: if verified {
+                BackendKind::PawnIo
+            } else {
+                BackendKind::Hybrid
+            },
+            last_probe_attempt: None,
+            probe_cooldown: Duration::from_secs(10),
+            pawnio_status,
+            pawnio_driver: Some(driver),
+            pawnio_init_note: if verified {
+                None
+            } else {
+                Some("Shared PawnIO driver is not board/chip verified; falling back".to_string())
+            },
         }
     }
 
     pub fn pawnio_status(&self) -> &PawnIoStatus {
         &self.pawnio_status
+    }
+
+    pub fn pawnio_driver(&self) -> Option<&Arc<Mutex<Nct6687dDriver>>> {
+        self.pawnio_driver.as_ref()
+    }
+
+    pub fn pawnio_init_note(&self) -> Option<&str> {
+        self.pawnio_init_note.as_deref()
     }
 }
 
@@ -1301,6 +1359,35 @@ impl SensorBackend for CompositeSensorBackend {
     }
 
     fn read_sensors(&mut self) -> Result<SensorSample, ContractError> {
+        // Tier 1: Signed PawnIO LpcIO + verified NCT6687D EC Space.
+        if let Some(ref drv_arc) = self.pawnio_driver {
+            match drv_arc.lock() {
+                Ok(mut drv) if drv.is_verified() => match drv.read_sensors() {
+                    Ok(mut sample) => {
+                        self.active_kind = BackendKind::PawnIo;
+                        if sample.cpu_temp_c.is_none() {
+                            if let Some(shm) = probe_shared_memory() {
+                                sample.cpu_temp_c = shm.cpu_temp_c;
+                            }
+                        }
+                        return Ok(sample);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "PawnIO Tier-1 sensor read failed; falling back");
+                        self.pawnio_init_note = Some(format!("PawnIO read error: {err}"));
+                    }
+                },
+                Ok(_) => {
+                    self.pawnio_init_note =
+                        Some("PawnIO NCT6687D verification check failed; falling back".to_string());
+                }
+                Err(_) => {
+                    self.pawnio_init_note =
+                        Some("PawnIO driver mutex poisoned; falling back".to_string());
+                }
+            }
+        }
+
         let should_probe = match self.last_probe_attempt {
             None => true,
             Some(prev) => {
@@ -1312,12 +1399,30 @@ impl SensorBackend for CompositeSensorBackend {
         if should_probe {
             self.last_probe_attempt = Some(Instant::now());
 
-            if let Some(shm_sample) = probe_shared_memory() {
+            // Tier 2: Read-only Shared Memory (HWiNFO64 SM2 / Afterburner MAHM).
+            if let Some(mut shm_sample) = probe_shared_memory() {
+                if let Some(ref pawnio_note) = self.pawnio_init_note {
+                    let base = shm_sample.status_note.take().unwrap_or_default();
+                    shm_sample.status_note = Some(if base.is_empty() {
+                        pawnio_note.clone()
+                    } else {
+                        format!("{base} | {pawnio_note}")
+                    });
+                }
                 self.active_kind = BackendKind::SharedMemory;
                 return Ok(shm_sample);
             }
 
-            if let Some(wmi_sample) = probe_wmi_sensors() {
+            // Tier 3: Read-only WMI (LibreHardwareMonitor / OpenHardwareMonitor / ACPI).
+            if let Some(mut wmi_sample) = probe_wmi_sensors() {
+                if let Some(ref pawnio_note) = self.pawnio_init_note {
+                    let base = wmi_sample.status_note.take().unwrap_or_default();
+                    wmi_sample.status_note = Some(if base.is_empty() {
+                        pawnio_note.clone()
+                    } else {
+                        format!("{base} | {pawnio_note}")
+                    });
+                }
                 self.active_kind = BackendKind::WmiLhm;
                 return Ok(wmi_sample);
             }
@@ -1326,10 +1431,12 @@ impl SensorBackend for CompositeSensorBackend {
             self.active_kind = BackendKind::Hybrid;
         }
 
-        let note = if self.pawnio_status.device_accessible {
-            "Hybrid mode active (PawnIO device detected; no user sensor module loaded)"
+        let note = if let Some(ref pawnio_note) = self.pawnio_init_note {
+            format!("Hybrid user-mode telemetry active ({pawnio_note})")
+        } else if self.pawnio_status.device_accessible {
+            "Hybrid mode active (PawnIO device detected; module/verification unavailable)".to_string()
         } else {
-            "Hybrid user-mode telemetry active (no SHM/LHM/PawnIO sensor bridge)"
+            "Hybrid user-mode telemetry active (no PawnIO/SHM/LHM sensor bridge)".to_string()
         };
 
         Ok(SensorSample {
@@ -1338,13 +1445,41 @@ impl SensorBackend for CompositeSensorBackend {
             fan_rpm: Vec::new(),
             gpu_fan_rpm: None,
             super_io_chip: None,
-            status_note: Some(note.to_string()),
+            status_note: Some(note),
         })
     }
 
     fn reconnect(&mut self) -> Result<(), ContractError> {
         self.last_probe_attempt = None;
         self.pawnio_status = probe_pawnio_availability();
+        if let Some(ref drv_arc) = self.pawnio_driver {
+            if let Ok(mut drv) = drv_arc.lock() {
+                if let Err(err) = drv.reconnect() {
+                    self.pawnio_init_note = Some(format!("PawnIO reconnect failed: {err}"));
+                } else {
+                    self.pawnio_init_note = None;
+                    self.active_kind = BackendKind::PawnIo;
+                }
+            }
+        } else if self.pawnio_status.device_accessible {
+            match Nct6687dDriver::open() {
+                Ok(drv) if drv.is_verified() => {
+                    self.pawnio_driver = Some(Arc::new(Mutex::new(drv)));
+                    self.pawnio_init_note = None;
+                    self.active_kind = BackendKind::PawnIo;
+                }
+                Ok(drv) => {
+                    self.pawnio_init_note = Some(format!(
+                        "PawnIO chip 0x{:04X} / board '{}' unverified",
+                        drv.chip_id(),
+                        drv.dmi().product
+                    ));
+                }
+                Err(err) => {
+                    self.pawnio_init_note = Some(err.to_string());
+                }
+            }
+        }
         Ok(())
     }
 }
