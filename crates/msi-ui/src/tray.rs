@@ -1,5 +1,5 @@
 use crate::error::UiError;
-use msi_contracts::{FanProfile, TelemetrySnapshot, UiCommand};
+use msi_contracts::{FanProfile, FanSource, SafetyState, TelemetrySnapshot, UiCommand};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -11,6 +11,43 @@ const WM_APP_TRAY_UPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP 
 const WM_APP_TRAY_QUIT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
 const MAX_TOOLTIP_CHARS: usize = 127;
+
+/// Visual status indicator for the pre-cached procedural tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayStatus {
+    Active,
+    BiosAuto,
+    ReadOnly,
+    Thermal,
+    Conflict,
+}
+
+impl TrayStatus {
+    fn dot_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Active => [16, 185, 129],   // Emerald
+            Self::BiosAuto => [148, 163, 184], // Slate
+            Self::ReadOnly => [56, 189, 248],  // Calm cyan-blue
+            Self::Thermal => [244, 92, 92],    // Coral red
+            Self::Conflict => [245, 158, 11],  // Amber warning
+        }
+    }
+}
+
+/// Classifies a [`TelemetrySnapshot`] into a [`TrayStatus`] for icon selection.
+pub fn classify_tray_status(snapshot: &TelemetrySnapshot) -> TrayStatus {
+    if !snapshot.conflict_apps.is_empty() {
+        TrayStatus::Conflict
+    } else if snapshot.safety_state == SafetyState::ThermalOverride {
+        TrayStatus::Thermal
+    } else if snapshot.active_profile == FanProfile::BiosAuto {
+        TrayStatus::BiosAuto
+    } else if snapshot.fan_write_enabled && snapshot.safety_state == SafetyState::Normal {
+        TrayStatus::Active
+    } else {
+        TrayStatus::ReadOnly
+    }
+}
 
 #[derive(Default)]
 struct TraySharedState {
@@ -81,17 +118,28 @@ impl TrayUpdateHandle {
     fn post_wake_message(&self, _quit: bool) {}
 }
 
-/// Formats the tray icon tooltip string: `CPU {t}°C | GPU {g}°C | {Profile} | {Mode}`.
+/// Formats the tray icon tooltip string: `CPU {t}°C | GPU {g}°C | {rpm} RPM | {Profile}`.
 pub fn format_tray_tooltip(snapshot: &TelemetrySnapshot) -> String {
     let cpu = format_temp(snapshot.cpu_temp_c);
     let gpu = format_temp(snapshot.gpu.as_ref().and_then(|g| g.temp_c));
+    let rpm = primary_mobo_rpm(snapshot)
+        .map(|r| format!("{r} RPM"))
+        .unwrap_or_else(|| "N/A RPM".to_string());
     let profile = format_profile_name(snapshot.active_profile);
-    let mode = if snapshot.fan_write_enabled {
-        "Active"
-    } else {
-        "Read-Only"
-    };
-    truncate_tooltip(format!("CPU {cpu} | GPU {gpu} | {profile} | {mode}"))
+    truncate_tooltip(format!("CPU {cpu} | GPU {gpu} | {rpm} | {profile}"))
+}
+
+fn primary_mobo_rpm(snapshot: &TelemetrySnapshot) -> Option<u32> {
+    let mobo_fans = snapshot
+        .fan_rpm
+        .iter()
+        .filter(|f| f.source == FanSource::Motherboard);
+    mobo_fans
+        .clone()
+        .find(|f| f.channel == 0 || f.label.to_ascii_lowercase().contains("cpu"))
+        .or_else(|| mobo_fans.clone().find(|f| f.rpm > 0))
+        .or_else(|| snapshot.fan_rpm.iter().find(|f| f.source == FanSource::Motherboard))
+        .map(|f| f.rpm)
 }
 
 fn format_temp(temp: Option<f32>) -> String {
@@ -126,24 +174,75 @@ fn truncate_tooltip(mut text: String) -> String {
     text
 }
 
-/// Generates a 32x32 RGBA tray icon procedurally in memory (no external `.ico` file required).
-fn build_procedural_tray_icon() -> Result<Icon, UiError> {
+struct TrayIconCache {
+    active: Icon,
+    bios_auto: Icon,
+    read_only: Icon,
+    thermal: Icon,
+    conflict: Icon,
+}
+
+impl TrayIconCache {
+    fn build() -> Result<Self, UiError> {
+        Ok(Self {
+            active: build_procedural_tray_icon(TrayStatus::Active)?,
+            bios_auto: build_procedural_tray_icon(TrayStatus::BiosAuto)?,
+            read_only: build_procedural_tray_icon(TrayStatus::ReadOnly)?,
+            thermal: build_procedural_tray_icon(TrayStatus::Thermal)?,
+            conflict: build_procedural_tray_icon(TrayStatus::Conflict)?,
+        })
+    }
+
+    fn get(&self, status: TrayStatus) -> &Icon {
+        match status {
+            TrayStatus::Active => &self.active,
+            TrayStatus::BiosAuto => &self.bios_auto,
+            TrayStatus::ReadOnly => &self.read_only,
+            TrayStatus::Thermal => &self.thermal,
+            TrayStatus::Conflict => &self.conflict,
+        }
+    }
+}
+
+/// Generates a 32x32 RGBA tray icon procedurally in memory with a distinct status dot.
+fn build_procedural_tray_icon(status: TrayStatus) -> Result<Icon, UiError> {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     let center = (SIZE as f32 - 1.0) / 2.0;
+    let [dr, dg, db] = status.dot_rgb();
+    let dot_cx = 24.5_f32;
+    let dot_cy = 24.5_f32;
 
     for y in 0..SIZE {
         for x in 0..SIZE {
             let idx = (y * SIZE + x) * 4;
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
+            let fx = x as f32;
+            let fy = y as f32;
+            let dx = fx - center;
+            let dy = fy - center;
             let dist = (dx * dx + dy * dy).sqrt();
+
+            // Bottom-right status badge dot with dark cutout ring
+            let dot_dist = ((fx - dot_cx).powi(2) + (fy - dot_cy).powi(2)).sqrt();
+            if dot_dist <= 4.3 {
+                rgba[idx] = dr;
+                rgba[idx + 1] = dg;
+                rgba[idx + 2] = db;
+                rgba[idx + 3] = 255;
+                continue;
+            }
+            if dot_dist <= 6.0 {
+                rgba[idx] = 13;
+                rgba[idx + 1] = 17;
+                rgba[idx + 2] = 23;
+                rgba[idx + 3] = 255;
+                continue;
+            }
 
             // Rounded dark badge background
             let corner_dist = dx.abs().max(dy.abs());
             let in_rounded_box =
                 corner_dist <= 14.5 && !((dx.abs() > 11.0 && dy.abs() > 11.0) && dist > 15.8);
-
             if !in_rounded_box {
                 continue;
             }
@@ -151,11 +250,10 @@ fn build_procedural_tray_icon() -> Result<Icon, UiError> {
             let is_border =
                 corner_dist >= 13.0 || (dx.abs() > 10.5 && dy.abs() > 10.5 && dist > 14.4);
             if is_border {
-                // Crisp cyan-blue accent border (#38BDF8)
-                rgba[idx] = 56;
-                rgba[idx + 1] = 189;
-                rgba[idx + 2] = 248;
-                rgba[idx + 3] = 255;
+                rgba[idx] = dr;
+                rgba[idx + 1] = dg;
+                rgba[idx + 2] = db;
+                rgba[idx + 3] = 210;
                 continue;
             }
 
@@ -166,9 +264,9 @@ fn build_procedural_tray_icon() -> Result<Icon, UiError> {
             let in_blade = (3.4..=10.8).contains(&dist) && blade_wave > 0.25;
 
             if in_hub {
-                rgba[idx] = 248;
-                rgba[idx + 1] = 250;
-                rgba[idx + 2] = 252;
+                rgba[idx] = 240;
+                rgba[idx + 1] = 245;
+                rgba[idx + 2] = 250;
                 rgba[idx + 3] = 255;
             } else if in_blade {
                 rgba[idx] = 56;
@@ -176,10 +274,9 @@ fn build_procedural_tray_icon() -> Result<Icon, UiError> {
                 rgba[idx + 2] = 248;
                 rgba[idx + 3] = 255;
             } else {
-                // Slate background (#121826)
-                rgba[idx] = 18;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 38;
+                rgba[idx] = 16;
+                rgba[idx + 1] = 22;
+                rgba[idx + 2] = 32;
                 rgba[idx + 3] = 255;
             }
         }
@@ -196,12 +293,18 @@ struct TrayMenuHandles {
     bios_auto: CheckMenuItem,
     mode_status: MenuItem,
     exit_item: MenuItem,
+    last_profile: Option<FanProfile>,
+    last_fan_write_enabled: Option<bool>,
+    last_status: Option<TrayStatus>,
+    last_tooltip: String,
 }
 
 impl TrayMenuHandles {
     fn build(
         initial_profile: FanProfile,
         initial_fan_write_enabled: bool,
+        initial_tooltip: &str,
+        initial_status: TrayStatus,
     ) -> Result<(Menu, Self), UiError> {
         let menu = Menu::new();
         let open_dashboard = MenuItem::new("Mở bảng điều khiển", true, None);
@@ -251,24 +354,55 @@ impl TrayMenuHandles {
                 bios_auto,
                 mode_status,
                 exit_item,
+                last_profile: Some(initial_profile),
+                last_fan_write_enabled: Some(initial_fan_write_enabled),
+                last_status: Some(initial_status),
+                last_tooltip: initial_tooltip.to_string(),
             },
         ))
     }
 
-    fn sync_profile(&self, profile: FanProfile) {
+    fn sync_profile(&mut self, profile: FanProfile) {
+        if self.last_profile == Some(profile) {
+            return;
+        }
         self.silent.set_checked(profile == FanProfile::Silent);
         self.balanced.set_checked(profile == FanProfile::Balanced);
         self.gaming.set_checked(profile == FanProfile::Gaming);
         self.bios_auto.set_checked(profile == FanProfile::BiosAuto);
+        self.last_profile = Some(profile);
     }
 
-    fn apply_snapshot(&self, tray_icon: &TrayIcon, snapshot: &TelemetrySnapshot) {
+    fn apply_snapshot(
+        &mut self,
+        tray_icon: &TrayIcon,
+        cache: &TrayIconCache,
+        snapshot: &TelemetrySnapshot,
+    ) {
         self.sync_profile(snapshot.active_profile);
-        self.mode_status
-            .set_text(mode_menu_label(snapshot.fan_write_enabled));
+
+        if self.last_fan_write_enabled != Some(snapshot.fan_write_enabled) {
+            self.mode_status
+                .set_text(mode_menu_label(snapshot.fan_write_enabled));
+            self.last_fan_write_enabled = Some(snapshot.fan_write_enabled);
+        }
+
+        let status = classify_tray_status(snapshot);
+        if self.last_status != Some(status) {
+            if let Err(err) = tray_icon.set_icon(Some(cache.get(status).clone())) {
+                tracing::warn!("failed to update tray icon: {err}");
+            } else {
+                self.last_status = Some(status);
+            }
+        }
+
         let tooltip = format_tray_tooltip(snapshot);
-        if let Err(err) = tray_icon.set_tooltip(Some(tooltip)) {
-            tracing::warn!("failed to update tray tooltip: {err}");
+        if tooltip != self.last_tooltip {
+            if let Err(err) = tray_icon.set_tooltip(Some(tooltip.clone())) {
+                tracing::warn!("failed to update tray tooltip: {err}");
+            } else {
+                self.last_tooltip = tooltip;
+            }
         }
     }
 }
@@ -291,23 +425,31 @@ pub fn run_tray_loop(
         TranslateMessage,
     };
 
-    let (menu, handles) = TrayMenuHandles::build(initial_profile, initial_fan_write_enabled)?;
-    let icon = build_procedural_tray_icon()?;
+    let initial_status = if initial_profile == FanProfile::BiosAuto {
+        TrayStatus::BiosAuto
+    } else if initial_fan_write_enabled {
+        TrayStatus::Active
+    } else {
+        TrayStatus::ReadOnly
+    };
     let initial_tooltip = format!(
-        "CPU N/A | GPU N/A | {} | {}",
-        format_profile_name(initial_profile),
-        if initial_fan_write_enabled {
-            "Active"
-        } else {
-            "Read-Only"
-        }
+        "CPU N/A | GPU N/A | N/A RPM | {}",
+        format_profile_name(initial_profile)
     );
+
+    let cache = TrayIconCache::build()?;
+    let (menu, mut handles) = TrayMenuHandles::build(
+        initial_profile,
+        initial_fan_write_enabled,
+        &initial_tooltip,
+        initial_status,
+    )?;
 
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip(initial_tooltip)
-        .with_icon(icon)
+        .with_icon(cache.get(initial_status).clone())
         .build()
         .map_err(|e| UiError::Tray(e.to_string()))?;
 
@@ -322,7 +464,7 @@ pub fn run_tray_loop(
     // Apply any snapshot sent before the message loop published its thread ID.
     if let Ok(mut guard) = receiver.shared.latest_snapshot.lock() {
         if let Some(snapshot) = guard.take() {
-            handles.apply_snapshot(&tray_icon, &snapshot);
+            handles.apply_snapshot(&tray_icon, &cache, &snapshot);
         }
     }
 
@@ -342,7 +484,7 @@ pub fn run_tray_loop(
             WM_APP_TRAY_UPDATE => {
                 if let Ok(mut guard) = receiver.shared.latest_snapshot.lock() {
                     if let Some(snapshot) = guard.take() {
-                        handles.apply_snapshot(&tray_icon, &snapshot);
+                        handles.apply_snapshot(&tray_icon, &cache, &snapshot);
                     }
                 }
             }
@@ -420,18 +562,24 @@ pub fn run_tray_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use msi_contracts::{BackendKind, GpuMetrics, SafetyState};
+    use msi_contracts::{BackendKind, FanReading, GpuMetrics, SafetyState};
 
-    #[test]
-    fn tooltip_formats_present_and_missing_sensors() {
-        let mut snap = TelemetrySnapshot {
+    fn base_snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot {
             timestamp_unix_ms: 0,
             cpu_temp_c: Some(54.2),
-            mobo_temp_c: None,
+            mobo_temp_c: Some(38.0),
             cpu_usage_pct: 12.0,
             ram_used_mb: 4000,
             ram_total_mb: 16000,
-            fan_rpm: vec![],
+            fan_rpm: vec![FanReading {
+                channel: 0,
+                label: "CPU".to_string(),
+                rpm: 1450,
+                duty_pct: Some(45),
+                source: FanSource::Motherboard,
+                verified_pwm: true,
+            }],
             gpu: Some(GpuMetrics {
                 name: "GTX 1660 Ti".to_string(),
                 temp_c: Some(59.0),
@@ -451,29 +599,62 @@ mod tests {
             target_duty_pct: None,
             fan_write_enabled: false,
             board_verified: false,
-            super_io_chip: None,
+            super_io_chip: Some("Nuvoton NCT6687D".to_string()),
             conflict_apps: vec![],
+            pawnio_ready: false,
+            is_admin: false,
             status_note: None,
-        };
+        }
+    }
 
+    #[test]
+    fn tooltip_formats_present_and_missing_sensors() {
+        let mut snap = base_snapshot();
         assert_eq!(
             format_tray_tooltip(&snap),
-            "CPU 54°C | GPU 59°C | Balanced | Read-Only"
+            "CPU 54°C | GPU 59°C | 1450 RPM | Balanced"
         );
 
         snap.cpu_temp_c = None;
         snap.gpu = None;
+        snap.fan_rpm.clear();
         snap.active_profile = FanProfile::BiosAuto;
-        snap.fan_write_enabled = true;
         assert_eq!(
             format_tray_tooltip(&snap),
-            "CPU N/A | GPU N/A | BIOS Auto | Active"
+            "CPU N/A | GPU N/A | N/A RPM | BIOS Auto"
         );
     }
 
     #[test]
-    fn procedural_icon_builds_valid_32x32_rgba() {
-        let icon = build_procedural_tray_icon().expect("icon should build");
-        drop(icon);
+    fn tray_status_classifies_priority_correctly() {
+        let mut snap = base_snapshot();
+        assert_eq!(classify_tray_status(&snap), TrayStatus::ReadOnly);
+
+        snap.fan_write_enabled = true;
+        snap.safety_state = SafetyState::Normal;
+        assert_eq!(classify_tray_status(&snap), TrayStatus::Active);
+
+        snap.active_profile = FanProfile::BiosAuto;
+        assert_eq!(classify_tray_status(&snap), TrayStatus::BiosAuto);
+
+        snap.safety_state = SafetyState::ThermalOverride;
+        assert_eq!(classify_tray_status(&snap), TrayStatus::Thermal);
+
+        snap.conflict_apps.push("MSI Center".to_string());
+        assert_eq!(classify_tray_status(&snap), TrayStatus::Conflict);
+    }
+
+    #[test]
+    fn procedural_icon_cache_builds_all_status_variants() {
+        let cache = TrayIconCache::build().expect("all 5 cached tray icons should build");
+        for status in [
+            TrayStatus::Active,
+            TrayStatus::BiosAuto,
+            TrayStatus::ReadOnly,
+            TrayStatus::Thermal,
+            TrayStatus::Conflict,
+        ] {
+            let _icon = cache.get(status);
+        }
     }
 }

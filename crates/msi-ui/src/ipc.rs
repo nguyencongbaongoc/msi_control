@@ -101,6 +101,8 @@ mod tests {
             board_verified: false,
             super_io_chip: None,
             conflict_apps: vec![],
+            pawnio_ready: false,
+            is_admin: false,
             status_note: Some("Read-only mode".to_string()),
         }
     }
@@ -136,6 +138,7 @@ mod tests {
             power_plans: vec![],
             fan_write_enabled: false,
             board_verified: false,
+            super_io_chip: Some("Nuvoton NCT6687D".to_string()),
             ui_settings: UiSettings::default(),
             log_path: "logs/msi_lite.log".to_string(),
             config_path: "config/msi_lite.toml".to_string(),
