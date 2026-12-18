@@ -23,6 +23,7 @@ pub struct CliOptions {
     pub dry_run: bool,
     pub enable_fan_write: bool,
     pub open_ui_on_start: bool,
+    pub replace_existing: bool,
     pub profile_override: Option<FanProfile>,
 }
 
@@ -33,6 +34,7 @@ impl Default for CliOptions {
             dry_run: true,
             enable_fan_write: false,
             open_ui_on_start: false,
+            replace_existing: false,
             profile_override: None,
         }
     }
@@ -96,6 +98,9 @@ where
                 opts.mode = RunMode::Tray;
                 opts.open_ui_on_start = true;
             }
+            "--replace-existing" => {
+                opts.replace_existing = true;
+            }
             "--ui-window" => {
                 opts.mode = RunMode::UiWindow;
             }
@@ -143,6 +148,7 @@ pub fn help_text() -> &'static str {
         "  --profile <silent|balanced|gaming|bios-auto>  Apply profile on startup\n",
         "  --headless-bench                       Run Tray polling loop without UI for scripts/bench.ps1\n",
         "  --open-ui                              Start Tray and immediately open the dashboard window\n",
+        "  --replace-existing                     Wait briefly for an exiting instance to release single-instance mutex\n",
         "  --ui-window                            Internal dashboard viewport mode (launched by Tray)\n",
         "  -h, --help                             Print this help message and safety defaults\n",
     )

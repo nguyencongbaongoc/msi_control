@@ -9,6 +9,7 @@
 //!   [`msi_contracts::UiCommand::SetUiVisible(false)`] and tears down the `eframe` / `glow`
 //!   render loop and process completely.
 
+pub(crate) mod elevate;
 pub mod error;
 pub mod icons;
 pub mod ipc;

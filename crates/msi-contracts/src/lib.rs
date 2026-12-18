@@ -160,11 +160,44 @@ pub enum ThemeMode {
     System,
 }
 
+/// UI accent color preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AccentPreset {
+    #[default]
+    CyanSteel,
+    MsiCrimson,
+    Emerald,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 3] = [Self::CyanSteel, Self::MsiCrimson, Self::Emerald];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::CyanSteel => "cyan",
+            Self::MsiCrimson => "crimson",
+            Self::Emerald => "emerald",
+        }
+    }
+}
+
+impl fmt::Display for AccentPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CyanSteel => write!(f, "Cyan Steel"),
+            Self::MsiCrimson => write!(f, "MSI Crimson"),
+            Self::Emerald => write!(f, "Emerald"),
+        }
+    }
+}
+
 /// User interface preferences persisted in `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub accent: AccentPreset,
     pub reduced_motion: bool,
     pub autostart_enabled: bool,
 }
@@ -271,6 +304,8 @@ pub struct UiStateInit {
     pub polling: PollingConfig,
     pub power_plans: Vec<PowerPlanInfo>,
     pub fan_write_enabled: bool,
+    #[serde(default)]
+    pub enable_fan_write_requested: bool,
     #[serde(default)]
     pub board_verified: bool,
     #[serde(default)]

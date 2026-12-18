@@ -19,6 +19,7 @@ const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct SharedRuntimeState {
     pub fan_write_enabled: bool,
+    pub enable_fan_write_requested: bool,
     pub board_verified: bool,
     pub power_plans: Vec<msi_contracts::PowerPlanInfo>,
     pub latest_snapshot: Option<TelemetrySnapshot>,
@@ -46,6 +47,7 @@ impl SharedRuntimeState {
             polling: cfg.polling,
             power_plans: self.power_plans.clone(),
             fan_write_enabled: self.fan_write_enabled,
+            enable_fan_write_requested: self.enable_fan_write_requested,
             board_verified: self.board_verified,
             super_io_chip,
             ui_settings: cfg.ui,
@@ -228,9 +230,9 @@ fn handle_client(
     while !shutdown.load(Ordering::Acquire) {
         match read_ipc_line::<_, IpcClientMessage>(&mut reader) {
             Ok(Some(IpcClientMessage::Command(cmd))) => {
-                let is_hide = matches!(cmd, UiCommand::SetUiVisible(false));
+                let should_break = matches!(cmd, UiCommand::SetUiVisible(false) | UiCommand::Shutdown);
                 let _ = cmd_tx.send(cmd);
-                if is_hide {
+                if should_break {
                     break;
                 }
             }

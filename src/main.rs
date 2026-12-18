@@ -37,7 +37,7 @@ struct SingleInstanceMutex {
 
 #[cfg(windows)]
 impl SingleInstanceMutex {
-    fn acquire() -> Result<Option<Self>, String> {
+    fn acquire_once() -> Result<Option<Self>, String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
@@ -66,6 +66,21 @@ impl SingleInstanceMutex {
         }
 
         Ok(Some(Self { handle }))
+    }
+
+    fn acquire_with_retry(max_wait: Duration) -> Result<Option<Self>, String> {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            match Self::acquire_once()? {
+                Some(m) => return Ok(Some(m)),
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
     }
 }
 
@@ -409,7 +424,13 @@ fn run_ui_window_mode() -> i32 {
 
 fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
     #[cfg(windows)]
-    let _mutex = match SingleInstanceMutex::acquire() {
+    let wait_for_mutex = if opts.replace_existing {
+        Duration::from_secs(6)
+    } else {
+        Duration::ZERO
+    };
+    #[cfg(windows)]
+    let _mutex = match SingleInstanceMutex::acquire_with_retry(wait_for_mutex) {
         Ok(Some(m)) => m,
         Ok(None) => {
             tracing::info!("Another msi_lite instance is already running; exiting cleanly");
@@ -457,6 +478,7 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
 
     let shared_state = Arc::new(Mutex::new(SharedRuntimeState {
         fan_write_enabled,
+        enable_fan_write_requested: opts.enable_fan_write,
         board_verified: fan.can_write_verified(),
         power_plans,
         latest_snapshot: None,
@@ -509,7 +531,12 @@ fn run_background_service(opts: &CliOptions, headless_bench: bool) -> i32 {
                         }
                     }
                     Err(msi_core::crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(msi_core::crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(msi_core::crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        if !headless_bench {
+                            tray_tx_for_sched.request_quit();
+                        }
+                        break;
+                    }
                 }
             }
         })

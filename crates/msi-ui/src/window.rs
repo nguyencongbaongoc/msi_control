@@ -1,24 +1,26 @@
+use crate::elevate::{ElevateResult, launch_elevated_async, open_directory_in_shell};
 use crate::error::UiError;
 use crate::icons::{
-    draw_board_icon, draw_cpu_icon, draw_fan_icon, draw_gpu_icon, draw_lock_icon,
-    draw_power_icon, draw_ram_icon, draw_settings_icon, draw_shield_icon, draw_theme_icon,
-    draw_thermometer_icon, paint_icon,
+    draw_accent_dot_icon, draw_balance_icon, draw_board_icon, draw_cpu_icon, draw_eco_icon,
+    draw_fan_hub_gauge, draw_fan_icon, draw_gpu_icon, draw_lock_icon, draw_logo_badge,
+    draw_power_icon, draw_ram_icon, draw_settings_icon, draw_shield_icon, draw_status_lamp,
+    draw_theme_icon, draw_thermometer_icon, paint_icon,
 };
 use crate::ipc::{IpcClientMessage, IpcServerMessage, read_ipc_line, write_ipc_line};
 use crate::theme::{
-    CONTROL_RADIUS, PILL_RADIUS, ThemePalette, apply_theme, configure_fonts, safety_color,
+    CONTROL_RADIUS, PILL_RADIUS, ThemePalette, accent_tokens, apply_theme, configure_fonts,
     temp_color,
 };
 use crate::widgets::{
-    SparklineRingBuffer, SparklineSample, SparklineSeries, ToastState, card_frame,
-    draw_dual_sparkline, draw_radial_gauge, draw_smooth_progress_bar, draw_toast,
-    segmented_profile_bar, smooth_exp, status_pill,
+    GaugeStyle, SparklineRingBuffer, SparklineSample, SparklineSeries, ToastState, card_frame,
+    card_frame_tight, draw_dual_sparkline, draw_multi_metric_chart, draw_radial_gauge,
+    draw_smooth_progress_bar, draw_toast, segmented_profile_bar, smooth_exp, status_pill,
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use msi_contracts::{
-    BackendKind, CurveConfig, FanCurvePoint, FanProfile, FanReading, FanSource, GpuMetrics,
-    PollingConfig, PowerPlanInfo, SafetyState, TelemetrySnapshot, ThemeMode, UiCommand, UiSettings,
-    UiStateInit,
+    AccentPreset, BackendKind, CurveConfig, FanCurvePoint, FanProfile, FanReading, FanSource,
+    GpuMetrics, PollingConfig, PowerPlanInfo, SafetyState, TelemetrySnapshot, ThemeMode, UiCommand,
+    UiSettings, UiStateInit,
 };
 use std::io::{BufReader, BufWriter};
 use std::net::{Shutdown, TcpStream};
@@ -33,9 +35,9 @@ const CURVE_TEMP_MIN: f32 = 20.0;
 const CURVE_TEMP_MAX: f32 = 100.0;
 const THERMAL_OVERRIDE_TEMP_C: f32 = 88.0;
 const DEFAULT_UI_POLL_MS: u64 = 1000;
-const WINDOW_DEFAULT_SIZE: [f32; 2] = [980.0, 640.0];
-const WINDOW_MIN_SIZE: [f32; 2] = [820.0, 540.0];
-const NAV_RAIL_WIDTH: f32 = 176.0;
+const WINDOW_DEFAULT_SIZE: [f32; 2] = [1060.0, 680.0];
+const WINDOW_MIN_SIZE: [f32; 2] = [860.0, 580.0];
+const NAV_RAIL_WIDTH: f32 = 196.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -159,7 +161,12 @@ pub fn run_egui_window(ipc_addr: &str, ipc_token: &str) -> Result<(), UiError> {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            apply_theme(&cc.egui_ctx, ThemeMode::Dark, false);
+            apply_theme(
+                &cc.egui_ctx,
+                ThemeMode::Dark,
+                AccentPreset::CyanSteel,
+                false,
+            );
             if let Ok(mut guard) = ctx_slot_for_app.lock() {
                 *guard = Some(cc.egui_ctx.clone());
             }
@@ -169,9 +176,26 @@ pub fn run_egui_window(ipc_addr: &str, ipc_token: &str) -> Result<(), UiError> {
     .map_err(|err| UiError::Window(err.to_string()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureScenario {
+    AdminPawnIo,
+    UserReadOnly,
+}
+
+impl CaptureScenario {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::AdminPawnIo => "admin",
+            Self::UserReadOnly => "user",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CaptureStep {
+    scenario: CaptureScenario,
     theme: ThemeMode,
+    accent: AccentPreset,
     width: f32,
     height: f32,
     tab: ActiveTab,
@@ -185,7 +209,10 @@ impl CaptureStep {
             ThemeMode::System => "system",
         };
         format!(
-            "{theme_slug}_{}x{}_{}.png",
+            "{}_{}_{}_{}x{}_{}.png",
+            self.scenario.slug(),
+            theme_slug,
+            self.accent.slug(),
             self.width as u32,
             self.height as u32,
             self.tab.slug()
@@ -205,19 +232,72 @@ struct CaptureController {
 
 impl CaptureController {
     fn new(out_dir: PathBuf, error_slot: Arc<Mutex<Option<String>>>) -> Self {
-        let mut steps = Vec::with_capacity(16);
-        for (w, h) in [(980.0_f32, 640.0_f32), (820.0_f32, 540.0_f32)] {
-            for theme in [ThemeMode::Dark, ThemeMode::Light] {
-                for tab in ActiveTab::ALL {
-                    steps.push(CaptureStep {
-                        theme,
-                        width: w,
-                        height: h,
-                        tab,
-                    });
-                }
-            }
+        let mut steps = Vec::with_capacity(18);
+        for tab in ActiveTab::ALL {
+            steps.push(CaptureStep {
+                scenario: CaptureScenario::AdminPawnIo,
+                theme: ThemeMode::Dark,
+                accent: AccentPreset::CyanSteel,
+                width: 1060.0,
+                height: 680.0,
+                tab,
+            });
         }
+        steps.push(CaptureStep {
+            scenario: CaptureScenario::AdminPawnIo,
+            theme: ThemeMode::Dark,
+            accent: AccentPreset::MsiCrimson,
+            width: 1060.0,
+            height: 680.0,
+            tab: ActiveTab::Overview,
+        });
+        for tab in ActiveTab::ALL {
+            steps.push(CaptureStep {
+                scenario: CaptureScenario::AdminPawnIo,
+                theme: ThemeMode::Light,
+                accent: AccentPreset::CyanSteel,
+                width: 1060.0,
+                height: 680.0,
+                tab,
+            });
+        }
+        for tab in ActiveTab::ALL {
+            steps.push(CaptureStep {
+                scenario: CaptureScenario::AdminPawnIo,
+                theme: ThemeMode::Dark,
+                accent: AccentPreset::CyanSteel,
+                width: 860.0,
+                height: 580.0,
+                tab,
+            });
+        }
+        steps.push(CaptureStep {
+            scenario: CaptureScenario::AdminPawnIo,
+            theme: ThemeMode::Light,
+            accent: AccentPreset::CyanSteel,
+            width: 860.0,
+            height: 580.0,
+            tab: ActiveTab::Overview,
+        });
+        for tab in [ActiveTab::Overview, ActiveTab::Fans] {
+            steps.push(CaptureStep {
+                scenario: CaptureScenario::UserReadOnly,
+                theme: ThemeMode::Dark,
+                accent: AccentPreset::CyanSteel,
+                width: 1060.0,
+                height: 680.0,
+                tab,
+            });
+        }
+        steps.push(CaptureStep {
+            scenario: CaptureScenario::UserReadOnly,
+            theme: ThemeMode::Dark,
+            accent: AccentPreset::CyanSteel,
+            width: 860.0,
+            height: 580.0,
+            tab: ActiveTab::Overview,
+        });
+
         Self {
             out_dir,
             steps,
@@ -238,8 +318,8 @@ impl CaptureController {
     }
 }
 
-/// Automated Visual QA capture runner using `eframe::run_native` with realistic mock
-/// live telemetry across all 4 tabs × Dark & Light × `980×640` & `820×540` (16 PNGs).
+/// Automated Visual QA capture runner across Admin/PawnIO and User/Read-Only states,
+/// Dark/Light themes, Cyan Steel & MSI Crimson accents, and `1060×680` / `860×580` viewports.
 pub fn run_egui_capture(out_dir: &Path) -> Result<(), UiError> {
     std::fs::create_dir_all(out_dir)?;
 
@@ -265,9 +345,14 @@ pub fn run_egui_capture(out_dir: &Path) -> Result<(), UiError> {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            apply_theme(&cc.egui_ctx, ThemeMode::Dark, true);
+            apply_theme(
+                &cc.egui_ctx,
+                ThemeMode::Dark,
+                AccentPreset::CyanSteel,
+                true,
+            );
             let mut app = MsiLiteWindowApp::new(dummy_rx, writer_stream);
-            app.seed_mock_capture_state();
+            app.seed_mock_capture_state(CaptureScenario::AdminPawnIo);
             app.capture = Some(CaptureController::new(out_dir_buf, error_slot_c));
             Ok(Box::new(app))
         }),
@@ -290,11 +375,15 @@ struct MotionState {
     gpu_arc: f32,
     ram_arc: f32,
     duty_arc: f32,
+    cpu_load_bar: f32,
+    gpu_util_bar: f32,
     vram_bar: f32,
     op_dot_temp: f32,
     op_dot_duty: f32,
     fan_angles: [f32; 8],
+    fan_omega: [f32; 8],
     pulse_phase: f32,
+    settling: bool,
 }
 
 impl Default for MotionState {
@@ -306,11 +395,34 @@ impl Default for MotionState {
             gpu_arc: 0.0,
             ram_arc: 0.0,
             duty_arc: 0.0,
+            cpu_load_bar: 0.0,
+            gpu_util_bar: 0.0,
             vram_bar: 0.0,
             op_dot_temp: 50.0,
             op_dot_duty: 45.0,
             fan_angles: [0.35, 1.15, 2.05, 0.75, 1.65, 2.45, 0.15, 1.35],
+            fan_omega: [0.0; 8],
             pulse_phase: 0.0,
+            settling: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChartSeriesToggles {
+    cpu_temp: bool,
+    gpu_temp: bool,
+    cpu_load: bool,
+    fan_duty: bool,
+}
+
+impl Default for ChartSeriesToggles {
+    fn default() -> Self {
+        Self {
+            cpu_temp: true,
+            gpu_temp: true,
+            cpu_load: false,
+            fan_duty: false,
         }
     }
 }
@@ -327,11 +439,18 @@ struct MsiLiteWindowApp {
     selected_power_plan_guid: String,
     import_path_input: String,
     sparkline: SparklineRingBuffer,
+    chart_toggles: ChartSeriesToggles,
+    cpu_temp_min: Option<f32>,
+    cpu_temp_max: Option<f32>,
+    gpu_temp_min: Option<f32>,
+    gpu_temp_max: Option<f32>,
     motion: MotionState,
     toast: ToastState,
     last_error: Option<String>,
     dragged_point_idx: Option<usize>,
     canvas_hovered: bool,
+    relaunch_enable_fan_write: bool,
+    elevate_rx: Option<Receiver<ElevateResult>>,
     sent_close_cmd: bool,
     remote_shutdown: bool,
     capture: Option<CaptureController>,
@@ -351,18 +470,25 @@ impl MsiLiteWindowApp {
             selected_power_plan_guid: String::new(),
             import_path_input: String::new(),
             sparkline: SparklineRingBuffer::new(),
+            chart_toggles: ChartSeriesToggles::default(),
+            cpu_temp_min: None,
+            cpu_temp_max: None,
+            gpu_temp_min: None,
+            gpu_temp_max: None,
             motion: MotionState::default(),
             toast: ToastState::default(),
             last_error: None,
             dragged_point_idx: None,
             canvas_hovered: false,
+            relaunch_enable_fan_write: false,
+            elevate_rx: None,
             sent_close_cmd: false,
             remote_shutdown: false,
             capture: None,
         }
     }
 
-    fn seed_mock_capture_state(&mut self) {
+    fn seed_mock_capture_state(&mut self, scenario: CaptureScenario) {
         let plans = vec![
             PowerPlanInfo {
                 guid: "381b4222-f694-41f0-9685-ff5bb260df2e".to_string(),
@@ -379,101 +505,150 @@ impl MsiLiteWindowApp {
                 name: "Power saver".to_string(),
                 active: false,
             },
-            PowerPlanInfo {
-                guid: "e9a42b02-d5df-448d-aa00-03f14749eb61".to_string(),
-                name: "Ultimate Performance".to_string(),
-                active: false,
-            },
-            PowerPlanInfo {
-                guid: "99999999-1111-2222-3333-444444444444".to_string(),
-                name: "MSI Silent Workstation".to_string(),
-                active: false,
-            },
         ];
 
-        for i in 0..40 {
-            let phase = i as f32 * 0.25;
-            let cpu_t = 57.5 + phase.sin() * 4.5 + (i as f32) * 0.14;
-            let gpu_t = 51.0 + (phase * 0.8).cos() * 3.2 + (i as f32) * 0.12;
-            let gpu_w = 24.0 + (phase * 1.1).sin().abs() * 34.0;
-            let gpu_clk = 1350.0 + (phase * 0.9).sin() * 280.0;
+        self.sparkline = SparklineRingBuffer::new();
+        self.cpu_temp_min = None;
+        self.cpu_temp_max = None;
+        self.gpu_temp_min = None;
+        self.gpu_temp_max = None;
+
+        let is_admin = scenario == CaptureScenario::AdminPawnIo;
+
+        for i in 0..54 {
+            let phase = i as f32 * 0.22;
+            let cpu_t = if is_admin {
+                Some(52.5 + phase.sin() * 4.5 + (i as f32) * 0.08)
+            } else {
+                None
+            };
+            let gpu_t = 48.0 + (phase * 0.8).cos() * 3.0 + (i as f32) * 0.11;
+            let cpu_l = 16.0 + (phase * 1.3).sin().abs() * 24.0;
+            let duty = if is_admin { Some(46.0 + (phase * 0.7).sin() * 6.0) } else { None };
+            let gpu_w = 18.0 + (phase * 1.1).sin().abs() * 28.0;
+            let gpu_clk = 1150.0 + (phase * 0.9).sin() * 320.0;
+            if let Some(ct) = cpu_t {
+                self.update_temp_extremes(Some(ct), Some(gpu_t));
+            } else {
+                self.update_temp_extremes(None, Some(gpu_t));
+            }
             self.sparkline.push(SparklineSample {
-                cpu_temp_c: Some(cpu_t),
+                cpu_temp_c: cpu_t,
                 gpu_temp_c: Some(gpu_t),
+                cpu_load_pct: Some(cpu_l),
+                fan_duty_pct: duty,
                 gpu_power_w: Some(gpu_w),
                 gpu_clock_mhz: Some(gpu_clk),
             });
         }
 
-        let snap = TelemetrySnapshot {
-            timestamp_unix_ms: 1_760_000_000_000,
-            cpu_temp_c: Some(64.0),
-            mobo_temp_c: Some(39.0),
-            cpu_usage_pct: 31.4,
-            ram_used_mb: 7840,
-            ram_total_mb: 16260,
-            fan_rpm: vec![
-                FanReading {
-                    channel: 0,
-                    label: "CPU_FAN1".to_string(),
-                    rpm: 2450,
-                    duty_pct: Some(62),
-                    source: FanSource::Motherboard,
-                    verified_pwm: true,
-                },
-                FanReading {
-                    channel: 1,
-                    label: "SYS_FAN1".to_string(),
-                    rpm: 1180,
-                    duty_pct: Some(48),
-                    source: FanSource::Motherboard,
-                    verified_pwm: true,
-                },
-                FanReading {
-                    channel: 2,
-                    label: "SYS_FAN2".to_string(),
-                    rpm: 940,
-                    duty_pct: None,
-                    source: FanSource::Motherboard,
-                    verified_pwm: false,
-                },
-            ],
-            gpu: Some(GpuMetrics {
-                name: "NVIDIA GeForce GTX 1660 Ti".to_string(),
-                temp_c: Some(57.0),
-                utilization_pct: Some(22),
-                vram_used_mb: Some(1920),
-                vram_total_mb: Some(6144),
-                clock_mhz: Some(1530),
-                power_w: Some(38.4),
-                fan_pct: Some(0),
-                fan_rpm: Some(0),
-            }),
-            active_power_plan: Some(plans[0].clone()),
-            backend_kind: BackendKind::Hybrid,
-            stale_ticks: 0,
-            safety_state: SafetyState::Normal,
-            active_profile: FanProfile::Balanced,
-            target_duty_pct: Some(62),
-            fan_write_enabled: true,
-            board_verified: true,
-            super_io_chip: Some("Nuvoton NCT6687D".to_string()),
-            conflict_apps: vec![],
-            pawnio_ready: true,
-            is_admin: true,
-            status_note: Some("Active PWM control verified on MS-7D20".to_string()),
+        let snap = if is_admin {
+            TelemetrySnapshot {
+                timestamp_unix_ms: 1_760_000_000_000,
+                cpu_temp_c: Some(58.0),
+                mobo_temp_c: Some(38.5),
+                cpu_usage_pct: 24.5,
+                ram_used_mb: 7840,
+                ram_total_mb: 16260,
+                fan_rpm: vec![
+                    FanReading {
+                        channel: 0,
+                        label: "CPU_FAN1".to_string(),
+                        rpm: 2420,
+                        duty_pct: Some(48),
+                        source: FanSource::Motherboard,
+                        verified_pwm: true,
+                    },
+                    FanReading {
+                        channel: 1,
+                        label: "SYS_FAN1".to_string(),
+                        rpm: 1120,
+                        duty_pct: Some(40),
+                        source: FanSource::Motherboard,
+                        verified_pwm: false,
+                    },
+                    FanReading {
+                        channel: 2,
+                        label: "SYS_FAN2".to_string(),
+                        rpm: 0,
+                        duty_pct: None,
+                        source: FanSource::Motherboard,
+                        verified_pwm: false,
+                    },
+                ],
+                gpu: Some(GpuMetrics {
+                    name: "NVIDIA GeForce GTX 1660 Ti".to_string(),
+                    temp_c: Some(56.0),
+                    utilization_pct: Some(14),
+                    vram_used_mb: Some(1920),
+                    vram_total_mb: Some(6144),
+                    clock_mhz: Some(1500),
+                    power_w: Some(26.4),
+                    fan_pct: Some(0),
+                    fan_rpm: None,
+                }),
+                active_power_plan: Some(plans[0].clone()),
+                backend_kind: BackendKind::PawnIo,
+                stale_ticks: 0,
+                safety_state: SafetyState::Normal,
+                active_profile: FanProfile::Balanced,
+                target_duty_pct: Some(48),
+                fan_write_enabled: true,
+                board_verified: true,
+                super_io_chip: Some("Nuvoton NCT6687D".to_string()),
+                conflict_apps: vec![],
+                pawnio_ready: true,
+                is_admin: true,
+                status_note: Some("Active PWM control verified on MS-7D20 (ch0)".to_string()),
+            }
+        } else {
+            TelemetrySnapshot {
+                timestamp_unix_ms: 1_760_000_000_000,
+                cpu_temp_c: None,
+                mobo_temp_c: None,
+                cpu_usage_pct: 18.2,
+                ram_used_mb: 7520,
+                ram_total_mb: 16260,
+                fan_rpm: vec![],
+                gpu: Some(GpuMetrics {
+                    name: "NVIDIA GeForce GTX 1660 Ti".to_string(),
+                    temp_c: Some(54.0),
+                    utilization_pct: Some(8),
+                    vram_used_mb: Some(1680),
+                    vram_total_mb: Some(6144),
+                    clock_mhz: Some(960),
+                    power_w: Some(19.8),
+                    fan_pct: Some(0),
+                    fan_rpm: None,
+                }),
+                active_power_plan: Some(plans[0].clone()),
+                backend_kind: BackendKind::Hybrid,
+                stale_ticks: 4,
+                safety_state: SafetyState::StaleFallback,
+                active_profile: FanProfile::BiosAuto,
+                target_duty_pct: Some(100),
+                fan_write_enabled: false,
+                board_verified: false,
+                super_io_chip: Some("Nuvoton NCT6687D".to_string()),
+                conflict_apps: vec![],
+                pawnio_ready: false,
+                is_admin: false,
+                status_note: Some("Chạy quyền User — cần Admin để mở PawnIO".to_string()),
+            }
         };
 
         let init = UiStateInit {
-            active_profile: FanProfile::Balanced,
+            active_profile: snap.active_profile,
             curve: CurveConfig::default(),
             polling: PollingConfig::default(),
             power_plans: plans.clone(),
-            fan_write_enabled: true,
-            board_verified: true,
+            fan_write_enabled: snap.fan_write_enabled,
+            enable_fan_write_requested: false,
+            board_verified: snap.board_verified,
             super_io_chip: Some("Nuvoton NCT6687D".to_string()),
             ui_settings: UiSettings {
                 theme: ThemeMode::Dark,
+                accent: AccentPreset::CyanSteel,
                 reduced_motion: true,
                 autostart_enabled: false,
             },
@@ -494,6 +669,17 @@ impl MsiLiteWindowApp {
         self.snap_motion_targets();
     }
 
+    fn update_temp_extremes(&mut self, cpu: Option<f32>, gpu: Option<f32>) {
+        if let Some(t) = cpu.filter(|t| t.is_finite()) {
+            self.cpu_temp_min = Some(self.cpu_temp_min.map_or(t, |m| m.min(t)));
+            self.cpu_temp_max = Some(self.cpu_temp_max.map_or(t, |m| m.max(t)));
+        }
+        if let Some(t) = gpu.filter(|t| t.is_finite()) {
+            self.gpu_temp_min = Some(self.gpu_temp_min.map_or(t, |m| m.min(t)));
+            self.gpu_temp_max = Some(self.gpu_temp_max.map_or(t, |m| m.max(t)));
+        }
+    }
+
     fn snap_motion_targets(&mut self) {
         if let Some(snap) = &self.latest_snapshot {
             self.motion.cpu_arc = snap
@@ -511,10 +697,16 @@ impl MsiLiteWindowApp {
             } else {
                 0.0
             };
-            self.motion.duty_arc = snap
-                .target_duty_pct
+            self.motion.duty_arc = effective_display_duty(snap)
                 .map(|d| (d as f32 / 100.0).clamp(0.0, 1.0))
-                .unwrap_or(0.45);
+                .unwrap_or(0.0);
+            self.motion.cpu_load_bar = (snap.cpu_usage_pct / 100.0).clamp(0.0, 1.0);
+            self.motion.gpu_util_bar = snap
+                .gpu
+                .as_ref()
+                .and_then(|g| g.utilization_pct)
+                .map(|u| (u as f32 / 100.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
             self.motion.vram_bar = snap
                 .gpu
                 .as_ref()
@@ -524,13 +716,13 @@ impl MsiLiteWindowApp {
                 })
                 .unwrap_or(0.0);
             self.motion.op_dot_temp = snap.cpu_temp_c.unwrap_or(50.0);
-            self.motion.op_dot_duty = snap
-                .target_duty_pct
+            self.motion.op_dot_duty = effective_display_duty(snap)
                 .map(|d| d as f32)
                 .unwrap_or_else(|| interpolate_curve(&self.draft_curve.points, self.motion.op_dot_temp));
         }
         self.motion.nav_pill_y = None;
         self.motion.profile_pill = None;
+        self.motion.settling = false;
     }
 
     fn polling_ui_ms(&self) -> u64 {
@@ -565,6 +757,20 @@ impl MsiLiteWindowApp {
             .unwrap_or(false)
     }
 
+    fn is_admin(&self) -> bool {
+        self.latest_snapshot.as_ref().is_some_and(|s| s.is_admin)
+    }
+
+    fn pawnio_ready(&self) -> bool {
+        self.latest_snapshot.as_ref().is_some_and(|s| s.pawnio_ready)
+    }
+
+    fn needs_admin_elevation(&self) -> bool {
+        self.latest_snapshot
+            .as_ref()
+            .is_some_and(|s| !s.is_admin && !s.pawnio_ready)
+    }
+
     fn super_io_chip(&self) -> &str {
         self.latest_snapshot
             .as_ref()
@@ -574,7 +780,7 @@ impl MsiLiteWindowApp {
                     .as_ref()
                     .and_then(|s| s.super_io_chip.as_deref())
             })
-            .unwrap_or("Detecting")
+            .unwrap_or("NCT6687D")
     }
 
     fn send_command(&mut self, cmd: UiCommand) {
@@ -609,10 +815,56 @@ impl MsiLiteWindowApp {
         }
     }
 
+    fn trigger_admin_relaunch(&mut self) {
+        if self.elevate_rx.is_some() {
+            return;
+        }
+        self.elevate_rx = Some(launch_elevated_async(self.relaunch_enable_fan_write));
+    }
+
+    fn poll_elevation(&mut self, ctx: &egui::Context) {
+        let result = if let Some(rx) = &self.elevate_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        let Some(res) = result else {
+            return;
+        };
+        self.elevate_rx = None;
+        match res {
+            ElevateResult::Launched => {
+                self.send_command(UiCommand::Shutdown);
+                self.remote_shutdown = true;
+                self.sent_close_cmd = true;
+                if let Ok(mut guard) = self.ipc_writer.lock() {
+                    if let Some(stream) = guard.take() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ElevateResult::Cancelled => {
+                self.toast
+                    .show("Đã hủy UAC — tiếp tục chạy ở quyền User", false);
+            }
+            ElevateResult::Failed(err) => {
+                self.toast
+                    .show(format!("Không thể nâng quyền Admin: {err}"), true);
+            }
+        }
+    }
+
     fn push_snapshot_to_ring(&mut self, snap: &TelemetrySnapshot) {
+        self.update_temp_extremes(
+            snap.cpu_temp_c,
+            snap.gpu.as_ref().and_then(|g| g.temp_c),
+        );
         self.sparkline.push(SparklineSample {
             cpu_temp_c: snap.cpu_temp_c,
             gpu_temp_c: snap.gpu.as_ref().and_then(|g| g.temp_c),
+            cpu_load_pct: Some(snap.cpu_usage_pct),
+            fan_duty_pct: effective_display_duty(snap).map(|d| d as f32),
             gpu_power_w: snap.gpu.as_ref().and_then(|g| g.power_w),
             gpu_clock_mhz: snap.gpu.as_ref().and_then(|g| g.clock_mhz.map(|c| c as f32)),
         });
@@ -625,6 +877,7 @@ impl MsiLiteWindowApp {
                     self.draft_curve = normalize_curve(init.curve.clone());
                     self.draft_polling = init.polling;
                     self.ui_settings = init.ui_settings;
+                    self.relaunch_enable_fan_write = init.enable_fan_write_requested;
                     if let Some(snap) = init.latest_snapshot.clone() {
                         self.push_snapshot_to_ring(&snap);
                         self.latest_snapshot = Some(snap);
@@ -665,6 +918,7 @@ impl MsiLiteWindowApp {
             self.motion.pulse_phase = (self.motion.pulse_phase + dt * 3.0) % std::f32::consts::TAU;
         }
 
+        let mut settling = false;
         if let Some(snap) = &self.latest_snapshot {
             let cpu_target = snap
                 .cpu_temp_c
@@ -681,9 +935,15 @@ impl MsiLiteWindowApp {
             } else {
                 0.0
             };
-            let duty_target = snap
-                .target_duty_pct
+            let duty_target = effective_display_duty(snap)
                 .map(|d| (d as f32 / 100.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let cpu_load_target = (snap.cpu_usage_pct / 100.0).clamp(0.0, 1.0);
+            let gpu_util_target = snap
+                .gpu
+                .as_ref()
+                .and_then(|g| g.utilization_pct)
+                .map(|u| (u as f32 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let vram_target = snap
                 .gpu
@@ -698,11 +958,22 @@ impl MsiLiteWindowApp {
             self.motion.gpu_arc = smooth_exp(self.motion.gpu_arc, gpu_target, 9.0, dt, rm);
             self.motion.ram_arc = smooth_exp(self.motion.ram_arc, ram_target, 9.0, dt, rm);
             self.motion.duty_arc = smooth_exp(self.motion.duty_arc, duty_target, 9.0, dt, rm);
+            self.motion.cpu_load_bar =
+                smooth_exp(self.motion.cpu_load_bar, cpu_load_target, 9.0, dt, rm);
+            self.motion.gpu_util_bar =
+                smooth_exp(self.motion.gpu_util_bar, gpu_util_target, 9.0, dt, rm);
             self.motion.vram_bar = smooth_exp(self.motion.vram_bar, vram_target, 9.0, dt, rm);
 
+            if (self.motion.cpu_arc - cpu_target).abs() > 0.002
+                || (self.motion.gpu_arc - gpu_target).abs() > 0.002
+                || (self.motion.ram_arc - ram_target).abs() > 0.002
+                || (self.motion.duty_arc - duty_target).abs() > 0.002
+            {
+                settling = true;
+            }
+
             let op_t = snap.cpu_temp_c.unwrap_or(50.0);
-            let op_d = snap
-                .target_duty_pct
+            let op_d = effective_display_duty(snap)
                 .map(|d| d as f32)
                 .unwrap_or_else(|| interpolate_curve(&self.draft_curve.points, op_t));
             self.motion.op_dot_temp = smooth_exp(self.motion.op_dot_temp, op_t, 10.0, dt, rm);
@@ -714,31 +985,46 @@ impl MsiLiteWindowApp {
                     .iter()
                     .filter(|f| f.source == FanSource::Motherboard);
                 for (idx, fan) in mobo_fans.take(7).enumerate() {
-                    if fan.rpm > 0 {
-                        let speed = (fan.rpm as f32 / 400.0).clamp(1.2, 12.0);
-                        self.motion.fan_angles[idx] =
-                            (self.motion.fan_angles[idx] + dt * speed) % std::f32::consts::TAU;
+                    let target_omega = if fan.rpm > 0 {
+                        (fan.rpm as f32 / 340.0).clamp(1.4, 13.0)
+                    } else {
+                        0.0
+                    };
+                    self.motion.fan_omega[idx] =
+                        smooth_exp(self.motion.fan_omega[idx], target_omega, 5.0, dt, false);
+                    if self.motion.fan_omega[idx] > 0.02 {
+                        self.motion.fan_angles[idx] = (self.motion.fan_angles[idx]
+                            + dt * self.motion.fan_omega[idx])
+                            % std::f32::consts::TAU;
                     }
                 }
-                let gpu_rpm = snap
-                    .gpu
-                    .as_ref()
-                    .and_then(|g| g.fan_rpm)
-                    .unwrap_or(0);
-                if gpu_rpm > 0 {
-                    let speed = (gpu_rpm as f32 / 400.0).clamp(1.2, 12.0);
-                    self.motion.fan_angles[7] =
-                        (self.motion.fan_angles[7] + dt * speed) % std::f32::consts::TAU;
+                let gpu_rpm = snap.gpu.as_ref().and_then(|g| g.fan_rpm).unwrap_or(0);
+                let target_gpu_omega = if gpu_rpm > 0 {
+                    (gpu_rpm as f32 / 340.0).clamp(1.4, 13.0)
+                } else {
+                    0.0
+                };
+                self.motion.fan_omega[7] =
+                    smooth_exp(self.motion.fan_omega[7], target_gpu_omega, 5.0, dt, false);
+                if self.motion.fan_omega[7] > 0.02 {
+                    self.motion.fan_angles[7] = (self.motion.fan_angles[7]
+                        + dt * self.motion.fan_omega[7])
+                        % std::f32::consts::TAU;
                 }
             }
         }
+        self.motion.settling = settling;
     }
 
-    fn is_animating(&self) -> bool {
+    fn is_animating_fast(&self) -> bool {
         if self.ui_settings.reduced_motion {
             return self.toast.is_active();
         }
-        self.dragged_point_idx.is_some() || self.canvas_hovered || self.toast.is_active()
+        self.dragged_point_idx.is_some()
+            || self.canvas_hovered
+            || self.toast.is_active()
+            || self.motion.settling
+            || self.elevate_rx.is_some()
     }
 
     fn schedule_adaptive_repaint(&self, ctx: &egui::Context) {
@@ -751,7 +1037,7 @@ impl MsiLiteWindowApp {
             ctx.request_repaint_after(Duration::from_millis(1000));
             return;
         }
-        if self.is_animating() {
+        if self.is_animating_fast() {
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
@@ -761,7 +1047,7 @@ impl MsiLiteWindowApp {
         }
         match self.tab {
             ActiveTab::Overview | ActiveTab::Fans | ActiveTab::PowerGpu => {
-                ctx.request_repaint_after(Duration::from_millis(40));
+                ctx.request_repaint_after(Duration::from_millis(36));
             }
             ActiveTab::Settings => {
                 ctx.request_repaint_after(Duration::from_millis(self.polling_ui_ms()));
@@ -803,8 +1089,10 @@ impl MsiLiteWindowApp {
 
         let step = ctrl.steps[ctrl.cursor];
         if ctrl.settle_frames == 0 {
+            self.seed_mock_capture_state(step.scenario);
             self.tab = step.tab;
             self.ui_settings.theme = step.theme;
+            self.ui_settings.accent = step.accent;
             self.ui_settings.reduced_motion = true;
             self.snap_motion_targets();
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
@@ -832,86 +1120,176 @@ impl MsiLiteWindowApp {
         self.capture = Some(ctrl);
     }
 
-    fn header_status(&self, palette: &ThemePalette) -> (&'static str, Color32) {
-        let safety = self
-            .latest_snapshot
-            .as_ref()
-            .map(|s| s.safety_state)
-            .unwrap_or(SafetyState::ReadOnly);
-
-        if safety == SafetyState::ThermalOverride {
-            ("THERMAL OVERRIDE", palette.hot)
-        } else if safety == SafetyState::WakeGrace {
-            ("WAKE GRACE", palette.calm)
-        } else if self.active_profile() == FanProfile::BiosAuto {
-            ("BIOS AUTO", palette.readonly)
-        } else if self.fan_write_enabled() && safety == SafetyState::Normal {
-            ("ACTIVE PWM", palette.safe)
-        } else {
-            ("READ-ONLY", palette.warm)
-        }
-    }
-
     fn render_top_header(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: &ThemePalette) {
+        let total_w = ui.available_width();
         egui::Frame::new()
             .fill(palette.bg_surface)
             .stroke(Stroke::new(1.0, palette.border_subtle))
-            .inner_margin(egui::Margin::symmetric(14, 10))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    paint_icon(ui, 22.0, |p, r| {
-                        draw_shield_icon(p, r, palette.accent, self.board_verified());
-                    });
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("msi_lite")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "MS-7D20 • {}",
-                                    self.super_io_chip()
-                                ))
-                                .size(12.0)
-                                .color(palette.text_muted),
-                            );
-                        });
-                    });
+                    paint_icon(ui, 24.0, |p, r| draw_logo_badge(p, r, palette));
+
+                    ui.label(
+                        egui::RichText::new("msi_lite")
+                            .size(15.5)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+
+                    let board_text = if total_w >= 960.0 {
+                        "MSI B560M-A PRO · MS-7D20"
+                    } else {
+                        "MS-7D20"
+                    };
+                    ui.label(
+                        egui::RichText::new(board_text)
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+
+                    // Dynamic chip / privilege status tag
+                    let chip_short = self
+                        .super_io_chip()
+                        .strip_prefix("Nuvoton ")
+                        .unwrap_or_else(|| self.super_io_chip())
+                        .to_string();
+                    let (chip_tag, chip_col) = if self.pawnio_ready() {
+                        (chip_short.as_str(), palette.safe)
+                    } else if self.needs_admin_elevation() {
+                        ("Chờ Admin", palette.warm)
+                    } else {
+                        ("Standby", palette.readonly)
+                    };
+                    status_pill(ui, chip_col, chip_tag, None);
+
+                    // Center Mini Telemetry Strip when away from Overview tab
+                    if self.tab != ActiveTab::Overview && total_w >= 950.0 {
+                        if let Some(snap) = &self.latest_snapshot {
+                            let gpu_t = snap.gpu.as_ref().and_then(|g| g.temp_c);
+                            let rpm_txt = primary_mobo_rpm(snap)
+                                .map(|r| format!("{r} RPM"))
+                                .unwrap_or_else(|| "-- RPM".to_string());
+                            egui::Frame::new()
+                                .fill(palette.bg_elevated)
+                                .stroke(Stroke::new(1.0, palette.border_subtle))
+                                .corner_radius(CornerRadius::same(PILL_RADIUS))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "CPU {} · GPU {} · {}",
+                                            fmt_temp_compact(snap.cpu_temp_c),
+                                            fmt_temp_compact(gpu_t),
+                                            rpm_txt
+                                        ))
+                                        .font(FontId::monospace(11.0))
+                                        .color(palette.text_secondary),
+                                    );
+                                });
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
                         if ui.button("Thu gọn Tray").clicked() {
                             self.notify_window_closing();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
 
-                        // Quick Theme cycle button
-                        let theme_label = match self.ui_settings.theme {
+                        // Compact Accent Preset icon button
+                        let (acc_resp, acc_painter) =
+                            ui.allocate_painter(Vec2::splat(26.0), Sense::click());
+                        let acc_bg = if acc_resp.hovered() {
+                            palette.bg_hover
+                        } else {
+                            palette.bg_elevated
+                        };
+                        acc_painter.rect_filled(
+                            acc_resp.rect,
+                            CornerRadius::same(PILL_RADIUS),
+                            acc_bg,
+                        );
+                        acc_painter.rect_stroke(
+                            acc_resp.rect,
+                            CornerRadius::same(PILL_RADIUS),
+                            Stroke::new(
+                                1.0,
+                                if acc_resp.hovered() {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        draw_accent_dot_icon(
+                            &acc_painter,
+                            acc_resp.rect.shrink(4.0),
+                            palette.accent,
+                            palette.text_secondary,
+                        );
+                        let acc_tip = format!(
+                            "Accent: {} (nhấn để đổi Cyan Steel / MSI Crimson / Emerald)",
+                            self.ui_settings.accent
+                        );
+                        if acc_resp.on_hover_text(acc_tip).clicked() {
+                            self.ui_settings.accent = match self.ui_settings.accent {
+                                AccentPreset::CyanSteel => AccentPreset::MsiCrimson,
+                                AccentPreset::MsiCrimson => AccentPreset::Emerald,
+                                AccentPreset::Emerald => AccentPreset::CyanSteel,
+                            };
+                            self.send_command(UiCommand::UpdateUiSettings(self.ui_settings));
+                            self.toast.show(
+                                format!("Accent: {}", self.ui_settings.accent),
+                                false,
+                            );
+                        }
+
+                        // Compact icon-only Theme cycle button (Dark / Light / System)
+                        let (thm_resp, thm_painter) =
+                            ui.allocate_painter(Vec2::splat(26.0), Sense::click());
+                        let thm_bg = if thm_resp.hovered() {
+                            palette.bg_hover
+                        } else {
+                            palette.bg_elevated
+                        };
+                        thm_painter.rect_filled(
+                            thm_resp.rect,
+                            CornerRadius::same(PILL_RADIUS),
+                            thm_bg,
+                        );
+                        thm_painter.rect_stroke(
+                            thm_resp.rect,
+                            CornerRadius::same(PILL_RADIUS),
+                            Stroke::new(
+                                1.0,
+                                if thm_resp.hovered() {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        draw_theme_icon(
+                            &thm_painter,
+                            thm_resp.rect.shrink(5.0),
+                            palette.text_secondary,
+                            self.ui_settings.theme,
+                        );
+                        let theme_name = match self.ui_settings.theme {
                             ThemeMode::Dark => "Dark",
                             ThemeMode::Light => "Light",
                             ThemeMode::System => "System",
                         };
-                        let theme_btn = ui
-                            .horizontal(|ui| {
-                                let resp = ui.button(format!("     {theme_label}"));
-                                let icon_rect = Rect::from_min_size(
-                                    Pos2::new(resp.rect.min.x + 8.0, resp.rect.center().y - 6.0),
-                                    Vec2::splat(12.0),
-                                );
-                                draw_theme_icon(
-                                    ui.painter(),
-                                    icon_rect,
-                                    palette.text_secondary,
-                                    self.ui_settings.theme,
-                                );
-                                resp
-                            })
-                            .inner;
-                        if theme_btn.clicked() {
+                        if thm_resp
+                            .on_hover_text(format!("Chủ đề: {theme_name} (Dark / Light / System)"))
+                            .clicked()
+                        {
                             self.ui_settings.theme = match self.ui_settings.theme {
                                 ThemeMode::Dark => ThemeMode::Light,
                                 ThemeMode::Light => ThemeMode::System,
@@ -924,18 +1302,50 @@ impl MsiLiteWindowApp {
                             );
                         }
 
-                        if ui.button("BIOS Auto").clicked() {
+                        // Action button: Trả BIOS Auto (highlighted when manual PWM is active)
+                        let manual_active = self.fan_write_enabled()
+                            && self.active_profile() != FanProfile::BiosAuto;
+                        let can_restore =
+                            manual_active || self.active_profile() != FanProfile::BiosAuto;
+                        let bios_btn = if manual_active {
+                            egui::Button::new(
+                                egui::RichText::new("Trả BIOS Auto")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.accent_soft)
+                            .stroke(Stroke::new(1.1, palette.accent))
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new("Trả BIOS Auto")
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            )
+                            .fill(palette.bg_surface)
+                            .stroke(Stroke::new(1.0, palette.border_subtle))
+                        };
+                        let bios_resp = ui
+                            .add_enabled(can_restore, bios_btn)
+                            .on_disabled_hover_text("Quạt đang ở chế độ BIOS Auto");
+                        if bios_resp.clicked() {
                             self.send_command(UiCommand::RestoreBiosAuto);
                             self.toast.show("Đã chuyển quạt về BIOS Auto", false);
                         }
 
-                        let (status_text, status_col) = self.header_status(palette);
+                        // Live Mode Badge (distinct from action button — zero duplication)
+                        let (badge_text, badge_col) = live_mode_badge(
+                            self.latest_snapshot.as_ref(),
+                            self.active_profile(),
+                            self.fan_write_enabled(),
+                            palette,
+                        );
                         let pulse = if self.ui_settings.reduced_motion {
                             None
                         } else {
                             Some(self.motion.pulse_phase)
                         };
-                        status_pill(ui, status_col, status_text, pulse);
+                        status_pill(ui, badge_col, badge_text, pulse);
                     });
                 });
             });
@@ -958,7 +1368,6 @@ impl MsiLiteWindowApp {
         let mut item_rects = [Rect::NOTHING; 4];
         let mut clicked_tab = None;
 
-        // First allocate button slots so we can paint sliding indicator pill behind active item
         let start_y = ui.cursor().min.y;
         let item_h = 38.0;
         let gap = 6.0;
@@ -996,7 +1405,7 @@ impl MsiLiteWindowApp {
             egui::StrokeKind::Inside,
         );
 
-        // Left vertical accent indicator bar
+        // Smooth sliding vertical accent bar
         let bar_rect = Rect::from_min_size(
             Pos2::new(active_pill_rect.min.x + 3.0, active_pill_rect.min.y + 8.0),
             Vec2::new(3.0, item_h - 16.0),
@@ -1040,7 +1449,7 @@ impl MsiLiteWindowApp {
                 Pos2::new(icon_rect.max.x + 10.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 tab.label(),
-                FontId::proportional(13.5),
+                FontId::proportional(13.0),
                 fg,
             );
 
@@ -1053,69 +1462,167 @@ impl MsiLiteWindowApp {
             self.tab = next;
         }
 
-        // Bottom diagnostics summary anchored at bottom of rail
-        let footer_rect = Rect::from_min_max(
-            Pos2::new(rail_rect.min.x + 10.0, rail_rect.max.y - 86.0),
-            Pos2::new(rail_rect.max.x - 10.0, rail_rect.max.y - 10.0),
+        // System Context Card pinned neatly at bottom of sidebar using bottom-up layout (zero clipping)
+        let rem_rect = Rect::from_min_max(
+            Pos2::new(rail_rect.min.x + 10.0, item_rects[3].max.y + 8.0),
+            Pos2::new(rail_rect.max.x - 10.0, rail_rect.max.y - 8.0),
         );
-        if footer_rect.min.y > item_rects[3].max.y + 12.0 {
-            let p = ui.painter_at(footer_rect);
-            p.rect_filled(
-                footer_rect,
-                CornerRadius::same(PILL_RADIUS),
-                palette.bg_elevated,
-            );
-            p.rect_stroke(
-                footer_rect,
-                CornerRadius::same(PILL_RADIUS),
-                Stroke::new(1.0, palette.border_subtle),
-                egui::StrokeKind::Inside,
-            );
-            let backend = self
-                .latest_snapshot
-                .as_ref()
-                .map(|s| s.backend_kind.to_string())
-                .unwrap_or_else(|| "Hybrid".to_string());
-            let pawnio = self
-                .latest_snapshot
-                .as_ref()
-                .map(|s| s.pawnio_ready)
-                .unwrap_or(false);
-            let admin = self
-                .latest_snapshot
-                .as_ref()
-                .map(|s| s.is_admin)
-                .unwrap_or(false);
+        if rem_rect.height() >= 120.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rem_rect), |ui| {
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    egui::Frame::new()
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0, palette.border_subtle))
+                        .corner_radius(CornerRadius::same(CONTROL_RADIUS))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_min_width(rem_rect.width() - 18.0);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().interact_size.y = 14.0;
+                                ui.label(
+                                    egui::RichText::new("NGỮ CẢNH HỆ THỐNG")
+                                        .size(9.5)
+                                        .strong()
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(2.0);
 
-            p.text(
-                Pos2::new(footer_rect.min.x + 10.0, footer_rect.min.y + 14.0),
-                egui::Align2::LEFT_CENTER,
-                format!("Backend: {backend}"),
-                FontId::monospace(11.0),
-                palette.text_secondary,
-            );
-            p.text(
-                Pos2::new(footer_rect.min.x + 10.0, footer_rect.min.y + 34.0),
-                egui::Align2::LEFT_CENTER,
-                if pawnio {
-                    "PawnIO: Ready"
-                } else {
-                    "PawnIO: Standby"
-                },
-                FontId::monospace(11.0),
-                if pawnio { palette.safe } else { palette.readonly },
-            );
-            p.text(
-                Pos2::new(footer_rect.min.x + 10.0, footer_rect.min.y + 54.0),
-                egui::Align2::LEFT_CENTER,
-                if admin { "Quyền: Admin" } else { "Quyền: User" },
-                FontId::monospace(11.0),
-                if admin { palette.calm } else { palette.text_muted },
-            );
+                                let plan_name = self
+                                    .latest_snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.active_power_plan.as_ref())
+                                    .map(|p| short_plan_name(&p.name))
+                                    .unwrap_or("Balanced");
+                                let backend = self
+                                    .latest_snapshot
+                                    .as_ref()
+                                    .map(|s| s.backend_kind.to_string())
+                                    .unwrap_or_else(|| "Hybrid".to_string());
+                                let pawnio = self.pawnio_ready();
+                                let admin = self.is_admin();
+                                let conflict = self
+                                    .latest_snapshot
+                                    .as_ref()
+                                    .is_some_and(|s| !s.conflict_apps.is_empty());
+
+                                ctx_row(ui, palette, "Power", plan_name, palette.text_primary);
+                                ctx_row(ui, palette, "Backend", &backend, palette.text_secondary);
+                                ctx_row(
+                                    ui,
+                                    palette,
+                                    "PawnIO",
+                                    if pawnio { "Ready" } else { "Standby" },
+                                    if pawnio { palette.safe } else { palette.readonly },
+                                );
+                                ctx_row(
+                                    ui,
+                                    palette,
+                                    "Quyền",
+                                    if admin { "Admin" } else { "User" },
+                                    if admin { palette.safe } else { palette.warm },
+                                );
+                                ctx_row(
+                                    ui,
+                                    palette,
+                                    "MSI Center",
+                                    if conflict { "Xung đột!" } else { "Ổn định" },
+                                    if conflict { palette.hot } else { palette.text_muted },
+                                );
+
+                                if !admin {
+                                    ui.add_space(4.0);
+                                    let busy = self.elevate_rx.is_some();
+                                    let btn_text = if busy {
+                                        "Đang mở UAC..."
+                                    } else {
+                                        "Nâng quyền Admin"
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(btn_text)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(palette.warning_bg)
+                                    .stroke(Stroke::new(1.0, palette.warm))
+                                    .min_size(Vec2::new(ui.available_width(), 24.0));
+                                    if ui.add_enabled(!busy, btn).clicked() {
+                                        self.trigger_admin_relaunch();
+                                    }
+                                }
+                            });
+                        });
+                });
+            });
         }
     }
 
     fn render_banners(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        if matches!(self.tab, ActiveTab::Overview | ActiveTab::Fans)
+            && self.needs_admin_elevation()
+        {
+            egui::Frame::new()
+                .fill(palette.warning_bg)
+                .stroke(Stroke::new(1.0, palette.warm))
+                .corner_radius(CornerRadius::same(PILL_RADIUS))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let avail = ui.available_width();
+                    let right_w = 236.0;
+                    let left_w = (avail - right_w - 10.0).max(180.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                paint_icon(ui, 17.0, |p, r| {
+                                    draw_shield_icon(p, r, palette.warm, false);
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Đang chạy quyền User — chưa đọc/ghi được chip NCT6687D (quạt & nhiệt độ CPU). Mở lại với quyền Administrator để kích hoạt PawnIO.",
+                                        )
+                                        .size(11.0)
+                                        .color(palette.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(right_w, 28.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let busy = self.elevate_rx.is_some();
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(if busy {
+                                        "Đang mở UAC..."
+                                    } else {
+                                        "Nâng quyền Admin"
+                                    })
+                                    .size(11.0)
+                                    .strong()
+                                    .color(palette.text_primary),
+                                )
+                                .fill(palette.bg_elevated)
+                                .stroke(Stroke::new(1.1, palette.warm));
+                                if ui.add_enabled(!busy, btn).clicked() {
+                                    self.trigger_admin_relaunch();
+                                }
+                                ui.checkbox(&mut self.relaunch_enable_fan_write, "Bật ghi quạt")
+                                    .on_hover_text(
+                                        "Truyền cờ --enable-fan-write khi khởi động lại quyền Admin",
+                                    );
+                            },
+                        );
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
         if let Some(snap) = &self.latest_snapshot {
             if !snap.conflict_apps.is_empty() {
                 egui::Frame::new()
@@ -1129,7 +1636,7 @@ impl MsiLiteWindowApp {
                                 "Cảnh báo xung đột phần mềm quạt: {} đang chạy. Khuyến nghị tắt để tránh tranh chấp Super I/O.",
                                 snap.conflict_apps.join(", ")
                             ))
-                            .size(12.0)
+                            .size(11.5)
                             .color(palette.text_primary),
                         );
                     });
@@ -1147,7 +1654,7 @@ impl MsiLiteWindowApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(err)
-                                .size(12.0)
+                                .size(11.5)
                                 .color(palette.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1164,188 +1671,481 @@ impl MsiLiteWindowApp {
     fn render_overview_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette, dt: f32) {
         let snap = self.latest_snapshot.clone();
         let avail_w = ui.available_width();
-        let cols = if avail_w >= 680.0 { 4 } else { 2 };
+        let is_wide = avail_w >= 720.0;
+        let cols = if is_wide { 4 } else { 2 };
 
-        // 4 KPI Cards with smooth radial arc gauges
         let gap = 8.0;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(150.0);
+        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+        let kpi_h = 122.0;
 
         let cpu_temp = snap.as_ref().and_then(|s| s.cpu_temp_c);
         let cpu_usage = snap.as_ref().map(|s| s.cpu_usage_pct).unwrap_or(0.0);
         let gpu_ref = snap.as_ref().and_then(|s| s.gpu.as_ref());
         let gpu_temp = gpu_ref.and_then(|g| g.temp_c);
         let gpu_util = gpu_ref.and_then(|g| g.utilization_pct);
+        let gpu_power = gpu_ref.and_then(|g| g.power_w);
+        let gpu_clk = gpu_ref.and_then(|g| g.clock_mhz);
+        let gpu_vram_used = gpu_ref.and_then(|g| g.vram_used_mb);
+        let gpu_vram_total = gpu_ref.and_then(|g| g.vram_total_mb);
         let ram_used = snap.as_ref().map(|s| s.ram_used_mb).unwrap_or(0);
         let ram_total = snap.as_ref().map(|s| s.ram_total_mb).unwrap_or(0);
+        let ram_avail = ram_total.saturating_sub(ram_used);
         let mobo_temp = snap.as_ref().and_then(|s| s.mobo_temp_c);
-        let target_duty = snap.as_ref().and_then(|s| s.target_duty_pct);
 
-        let render_kpi = |ui: &mut egui::Ui,
-                          title: &str,
-                          sub: String,
-                          gauge_frac: f32,
-                          gauge_val: String,
-                          gauge_unit: &str,
-                          accent: Color32,
-                          icon_fn: &dyn Fn(&egui::Painter, Rect)| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(card_w, 134.0),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    card_frame(ui, palette, |ui| {
-                        ui.set_min_width(card_w - 26.0);
-                        ui.horizontal(|ui| {
-                            paint_icon(ui, 16.0, icon_fn);
-                            ui.label(
-                                egui::RichText::new(title)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(palette.text_secondary),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            draw_radial_gauge(
-                                ui,
-                                palette,
-                                68.0,
-                                gauge_frac,
-                                accent,
-                                &gauge_val,
-                                gauge_unit,
-                            );
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(sub)
-                                        .font(FontId::monospace(11.5))
-                                        .color(palette.text_secondary),
-                                );
-                            });
-                        });
-                    });
-                },
-            );
+        let real_duty = snap.as_ref().and_then(effective_display_duty);
+        let mobo_status = snap
+            .as_ref()
+            .map(mainboard_status_label)
+            .unwrap_or("Standby");
+        let sys_col = snap
+            .as_ref()
+            .map(|s| mainboard_card_color(palette, s))
+            .unwrap_or(palette.readonly);
+        let cpu_source = match snap.as_ref().map(|s| s.backend_kind) {
+            Some(BackendKind::PawnIo) => "Package DTS",
+            Some(BackendKind::SharedMemory) => "HWiNFO SHM",
+            Some(BackendKind::WmiLhm) => "WMI Sensor",
+            Some(BackendKind::Mock) => "Mock Sensor",
+            _ if self.needs_admin_elevation() => "Chờ PawnIO",
+            _ => "Hybrid",
         };
+        let cpu_minmax = match (self.cpu_temp_min, self.cpu_temp_max) {
+            (Some(lo), Some(hi)) => format!("Min {lo:.0}° / Max {hi:.0}°"),
+            _ => "Chưa có dữ liệu".to_string(),
+        };
+        let vram_str = match (gpu_vram_used, gpu_vram_total) {
+            (Some(u), Some(t)) => format!("VRAM {:.1}/{:.0} GB", u as f32 / 1024.0, t as f32 / 1024.0),
+            _ => "VRAM --".to_string(),
+        };
+        let plan_short = snap
+            .as_ref()
+            .and_then(|s| s.active_power_plan.as_ref())
+            .map(|p| short_plan_name(&p.name))
+            .unwrap_or("Balanced");
 
         let cpu_col = temp_color(palette, cpu_temp);
         let gpu_col = temp_color(palette, gpu_temp);
         let ram_col = if self.motion.ram_arc > 0.85 {
             palette.warm
         } else {
-            palette.calm
+            palette.accent
         };
-        let sys_col = safety_color(
-            palette,
-            snap.as_ref()
-                .map(|s| s.safety_state)
-                .unwrap_or(SafetyState::ReadOnly),
-        );
 
-        let draw_cards_row = |ui: &mut egui::Ui, start: usize, end: usize| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for idx in start..end {
-                    match idx {
-                        0 => render_kpi(
-                            ui,
-                            "CPU i5-11400F",
-                            format!("Tải: {cpu_usage:.0}%\n{}", self.super_io_chip()),
-                            self.motion.cpu_arc,
-                            fmt_temp_short(cpu_temp),
-                            "°C",
-                            cpu_col,
-                            &|p, r| draw_cpu_icon(p, r, cpu_col),
-                        ),
-                        1 => render_kpi(
-                            ui,
-                            "GPU GTX 1660 Ti",
-                            format!(
-                                "Tải: {}\n{} MHz",
-                                gpu_util.map(|u| format!("{u}%")).unwrap_or_else(|| "N/A".into()),
-                                gpu_ref
-                                    .and_then(|g| g.clock_mhz)
-                                    .map(|c| c.to_string())
-                                    .unwrap_or_else(|| "--".into())
-                            ),
-                            self.motion.gpu_arc,
-                            fmt_temp_short(gpu_temp),
-                            "°C",
-                            gpu_col,
-                            &|p, r| draw_gpu_icon(p, r, gpu_col),
-                        ),
-                        2 => render_kpi(
-                            ui,
-                            "RAM 16 GB",
-                            format!(
-                                "{:.1}/{:.1} GB\n{} MB",
-                                ram_used as f32 / 1024.0,
-                                ram_total as f32 / 1024.0,
-                                ram_used
-                            ),
-                            self.motion.ram_arc,
-                            format!("{:.0}", self.motion.ram_arc * 100.0),
-                            "%",
-                            ram_col,
-                            &|p, r| draw_ram_icon(p, r, ram_col),
-                        ),
-                        _ => render_kpi(
-                            ui,
-                            "Bo mạch & Hệ thống",
-                            format!(
-                                "Board: {}\nDuty: {}",
-                                fmt_temp(mobo_temp),
-                                target_duty
-                                    .map(|d| format!("{d}%"))
-                                    .unwrap_or_else(|| "BIOS".into())
-                            ),
-                            self.motion.duty_arc,
-                            target_duty
-                                .map(|d| format!("{d}"))
-                                .unwrap_or_else(|| "AUTO".into()),
-                            if target_duty.is_some() { "% PWM" } else { "BIOS" },
-                            sys_col,
-                            &|p, r| draw_board_icon(p, r, sys_col),
-                        ),
-                    }
-                }
-            });
+        // Row 1: 4 Hero KPI Cards
+        let draw_kpi_card = |ui: &mut egui::Ui, spec: HeroKpiSpec<'_>| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(card_w, kpi_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    card_frame_tight(ui, palette, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.set_min_size(Vec2::new(card_w - 20.0, kpi_h - 20.0));
+                        ui.set_max_width(card_w - 20.0);
+                        ui.horizontal(|ui| {
+                            paint_icon(ui, 15.0, spec.icon_fn);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(spec.title)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            draw_radial_gauge(
+                                ui,
+                                palette,
+                                60.0,
+                                spec.gauge_frac,
+                                spec.gauge_style,
+                                &spec.gauge_val,
+                                spec.gauge_unit,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(spec.line1)
+                                            .font(FontId::monospace(11.0))
+                                            .color(palette.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(spec.line2)
+                                            .font(FontId::monospace(10.5))
+                                            .color(palette.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(spec.line3)
+                                            .size(10.5)
+                                            .color(palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        draw_smooth_progress_bar(ui, palette, spec.bar_frac, spec.bar_color, 4.5);
+                    });
+                },
+            );
+        };
+
+        let render_kpi_idx = |ui: &mut egui::Ui, idx: usize| match idx {
+            0 => draw_kpi_card(
+                ui,
+                HeroKpiSpec {
+                    title: "CPU i5-11400F",
+                    gauge_frac: self.motion.cpu_arc,
+                    gauge_style: GaugeStyle::ThermalGradient,
+                    gauge_val: fmt_temp_short(cpu_temp),
+                    gauge_unit: "°C",
+                    line1: format!("Tải: {cpu_usage:.0}%"),
+                    line2: cpu_minmax.clone(),
+                    line3: cpu_source.to_string(),
+                    bar_frac: self.motion.cpu_load_bar,
+                    bar_color: cpu_col,
+                    icon_fn: &|p, r| draw_cpu_icon(p, r, cpu_col),
+                },
+            ),
+            1 => draw_kpi_card(
+                ui,
+                HeroKpiSpec {
+                    title: "GPU GTX 1660 Ti",
+                    gauge_frac: self.motion.gpu_arc,
+                    gauge_style: GaugeStyle::ThermalGradient,
+                    gauge_val: fmt_temp_short(gpu_temp),
+                    gauge_unit: "°C",
+                    line1: format!(
+                        "Tải {} · {}",
+                        gpu_util.map(|u| format!("{u}%")).unwrap_or_else(|| "--".into()),
+                        gpu_power.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into())
+                    ),
+                    line2: vram_str.clone(),
+                    line3: gpu_clk
+                        .map(|c| format!("Core {c} MHz"))
+                        .unwrap_or_else(|| "Core -- MHz".into()),
+                    bar_frac: self.motion.vram_bar,
+                    bar_color: gpu_col,
+                    icon_fn: &|p, r| draw_gpu_icon(p, r, gpu_col),
+                },
+            ),
+            2 => draw_kpi_card(
+                ui,
+                HeroKpiSpec {
+                    title: "RAM 16 GB",
+                    gauge_frac: self.motion.ram_arc,
+                    gauge_style: GaugeStyle::Solid(ram_col),
+                    gauge_val: format!("{:.0}", self.motion.ram_arc * 100.0),
+                    gauge_unit: "%",
+                    line1: format!("Dùng: {:.1} GB", ram_used as f32 / 1024.0),
+                    line2: format!("Trống: {:.1} GB", ram_avail as f32 / 1024.0),
+                    line3: format!("Tổng: {:.1} GB", ram_total as f32 / 1024.0),
+                    bar_frac: self.motion.ram_arc,
+                    bar_color: ram_col,
+                    icon_fn: &|p, r| draw_ram_icon(p, r, ram_col),
+                },
+            ),
+            _ => draw_kpi_card(
+                ui,
+                HeroKpiSpec {
+                    title: "Bo mạch MS-7D20",
+                    gauge_frac: if real_duty.is_some() {
+                        self.motion.duty_arc
+                    } else {
+                        0.0
+                    },
+                    gauge_style: GaugeStyle::Solid(sys_col),
+                    gauge_val: real_duty
+                        .map(|d| format!("{d}"))
+                        .unwrap_or_else(|| "--".into()),
+                    gauge_unit: if real_duty.is_some() {
+                        "PWM"
+                    } else if self.needs_admin_elevation() {
+                        "User"
+                    } else {
+                        "Auto"
+                    },
+                    line1: format!("System: {}", fmt_temp(mobo_temp)),
+                    line2: if self.pawnio_ready() {
+                        self.super_io_chip()
+                            .strip_prefix("Nuvoton ")
+                            .unwrap_or_else(|| self.super_io_chip())
+                            .to_string()
+                    } else {
+                        mobo_status.to_string()
+                    },
+                    line3: format!("Plan: {plan_short}"),
+                    bar_frac: if real_duty.is_some() {
+                        self.motion.duty_arc
+                    } else {
+                        0.0
+                    },
+                    bar_color: sys_col,
+                    icon_fn: &|p, r| draw_board_icon(p, r, sys_col),
+                },
+            ),
         };
 
         if cols == 4 {
-            draw_cards_row(ui, 0, 4);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for idx in 0..4 {
+                    render_kpi_idx(ui, idx);
+                }
+            });
         } else {
-            draw_cards_row(ui, 0, 2);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                render_kpi_idx(ui, 0);
+                render_kpi_idx(ui, 1);
+            });
             ui.add_space(6.0);
-            draw_cards_row(ui, 2, 4);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                render_kpi_idx(ui, 2);
+                render_kpi_idx(ui, 3);
+            });
         }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
-        // Quick Profile Segmented Control
-        card_frame(ui, palette, |ui| {
+        // Row 2: Bento Split (Left ~61.5% Multi-Metric Chart + Right ~38.5% Quick Profile & Dual Fan Cards)
+        let rem_after_row1 = ui.available_height();
+        let row2_target_h = if is_wide {
+            (rem_after_row1 - 10.0).clamp(270.0, 440.0)
+        } else {
+            300.0
+        };
+
+        if is_wide {
+            let split_gap = 10.0;
+            let left_w = ((avail_w - split_gap) * 0.615).floor();
+            let right_w = (avail_w - split_gap - left_w).max(260.0);
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = split_gap;
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, row2_target_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        self.render_overview_chart_card(ui, palette, left_w, row2_target_h);
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, row2_target_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        self.render_overview_right_column(
+                            ui,
+                            palette,
+                            dt,
+                            right_w,
+                            row2_target_h,
+                            snap.as_ref(),
+                        );
+                    },
+                );
+            });
+        } else {
+            self.render_overview_chart_card(ui, palette, avail_w, 290.0);
+            ui.add_space(8.0);
+            self.render_overview_right_column(
+                ui,
+                palette,
+                dt,
+                avail_w,
+                320.0,
+                snap.as_ref(),
+            );
+        }
+    }
+
+    fn render_overview_chart_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        card_w: f32,
+        card_h: f32,
+    ) {
+        card_frame_tight(ui, palette, |ui| {
+            ui.set_min_size(Vec2::new(card_w - 20.0, card_h - 22.0));
+            ui.set_max_width(card_w - 20.0);
+
+            ui.horizontal(|ui| {
+                paint_icon(ui, 15.0, |p, r| {
+                    draw_thermometer_icon(p, r, palette.accent, self.motion.cpu_arc);
+                });
+                ui.label(
+                    egui::RichText::new("Biểu đồ Telemetry trực tiếp")
+                        .size(13.0)
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    toggle_chip(ui, palette, "Duty%", palette.warm, &mut self.chart_toggles.fan_duty);
+                    toggle_chip(
+                        ui,
+                        palette,
+                        "Load%",
+                        palette.accent,
+                        &mut self.chart_toggles.cpu_load,
+                    );
+                    toggle_chip(ui, palette, "GPU°C", palette.safe, &mut self.chart_toggles.gpu_temp);
+                    toggle_chip(ui, palette, "CPU°C", palette.teal, &mut self.chart_toggles.cpu_temp);
+                });
+            });
+
+            // Guarantee at least one series stays active
+            if !self.chart_toggles.cpu_temp
+                && !self.chart_toggles.gpu_temp
+                && !self.chart_toggles.cpu_load
+                && !self.chart_toggles.fan_duty
+            {
+                self.chart_toggles.cpu_temp = true;
+            }
+
+            ui.add_space(4.0);
+
+            // Min / Avg / Max stat chips strip
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                if let Some((lo, avg, hi)) = self.sparkline.series_stats(|s| s.cpu_temp_c) {
+                    stat_chip(
+                        ui,
+                        palette,
+                        "CPU",
+                        &format!("{lo:.0}° / {avg:.0}° / {hi:.0}°"),
+                        palette.teal,
+                    );
+                } else {
+                    stat_chip(ui, palette, "CPU", "-- / -- / --", palette.readonly);
+                }
+                if let Some((lo, avg, hi)) = self.sparkline.series_stats(|s| s.gpu_temp_c) {
+                    stat_chip(
+                        ui,
+                        palette,
+                        "GPU",
+                        &format!("{lo:.0}° / {avg:.0}° / {hi:.0}°"),
+                        palette.safe,
+                    );
+                }
+                if self.chart_toggles.cpu_load {
+                    if let Some((lo, avg, hi)) = self.sparkline.series_stats(|s| s.cpu_load_pct) {
+                        stat_chip(
+                            ui,
+                            palette,
+                            "Load",
+                            &format!("{lo:.0}% / {avg:.0}% / {hi:.0}%"),
+                            palette.accent,
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(5.0);
+
+            let mut active_series = Vec::with_capacity(4);
+            if self.chart_toggles.cpu_temp {
+                active_series.push(SparklineSeries {
+                    label: "CPU",
+                    unit: "°C",
+                    color: palette.teal,
+                    min_y: 25.0,
+                    max_y: 95.0,
+                    value_fn: |s| s.cpu_temp_c,
+                });
+            }
+            if self.chart_toggles.gpu_temp {
+                active_series.push(SparklineSeries {
+                    label: "GPU",
+                    unit: "°C",
+                    color: palette.safe,
+                    min_y: 25.0,
+                    max_y: 95.0,
+                    value_fn: |s| s.gpu_temp_c,
+                });
+            }
+            if self.chart_toggles.cpu_load {
+                active_series.push(SparklineSeries {
+                    label: "CPU Load",
+                    unit: "%",
+                    color: palette.accent,
+                    min_y: 0.0,
+                    max_y: 100.0,
+                    value_fn: |s| s.cpu_load_pct,
+                });
+            }
+            if self.chart_toggles.fan_duty {
+                active_series.push(SparklineSeries {
+                    label: "Fan Duty",
+                    unit: "%",
+                    color: palette.warm,
+                    min_y: 0.0,
+                    max_y: 100.0,
+                    value_fn: |s| s.fan_duty_pct,
+                });
+            }
+
+            let show_pct_axis = self.chart_toggles.cpu_load || self.chart_toggles.fan_duty;
+            let plot_h = (ui.available_height() - 12.0).clamp(140.0, (card_h - 86.0).max(140.0));
+            let hovered = draw_multi_metric_chart(
+                ui,
+                palette,
+                &self.sparkline,
+                plot_h,
+                &active_series,
+                show_pct_axis,
+                self.motion.pulse_phase,
+                self.ui_settings.reduced_motion,
+            );
+            self.canvas_hovered = self.canvas_hovered || hovered;
+        });
+    }
+
+    fn render_overview_right_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        dt: f32,
+        col_w: f32,
+        col_h: f32,
+        snap: Option<&TelemetrySnapshot>,
+    ) {
+        // Top card: Quick Profile Segmented Pill + 1-line curve summary
+        let active_profile = self.active_profile();
+        card_frame_tight(ui, palette, |ui| {
+            ui.set_max_width(col_w - 20.0);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Chế độ Quạt nhanh")
-                        .size(13.0)
+                        .size(12.5)
                         .strong()
                         .color(palette.text_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(if self.fan_write_enabled() {
-                            "PWM Active"
-                        } else {
-                            "Mô phỏng an toàn (Read-Only)"
-                        })
-                        .size(11.5)
-                        .color(palette.text_muted),
-                    );
+                    let mode_tag = if self.fan_write_enabled() {
+                        ("PWM Active", palette.safe)
+                    } else if self.needs_admin_elevation() {
+                        ("Chờ Admin", palette.warm)
+                    } else {
+                        ("Read-Only", palette.readonly)
+                    };
+                    ui.label(egui::RichText::new(mode_tag.0).size(11.0).color(mode_tag.1));
                 });
             });
-            ui.add_space(6.0);
-            let active_profile = self.active_profile();
+            ui.add_space(5.0);
             if let Some(chosen) = segmented_profile_bar(
                 ui,
                 palette,
@@ -1357,129 +2157,119 @@ impl MsiLiteWindowApp {
                 self.send_command(UiCommand::SetProfile(chosen));
                 self.toast.show(format!("Đã chọn cấu hình {chosen}"), false);
             }
-        });
-
-        ui.add_space(8.0);
-
-        // Live Dual Sparkline (CPU°C + GPU°C)
-        card_frame(ui, palette, |ui| {
-            ui.horizontal(|ui| {
-                paint_icon(ui, 15.0, |p, r| {
-                    draw_thermometer_icon(p, r, palette.calm, self.motion.cpu_arc);
-                });
-                ui.label(
-                    egui::RichText::new("Biểu đồ nhiệt độ trực tiếp (90 mẫu)")
-                        .size(13.0)
-                        .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("■ GPU {}", fmt_temp(gpu_temp)))
-                            .font(FontId::monospace(11.5))
-                            .color(palette.safe),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!("■ CPU {}", fmt_temp(cpu_temp)))
-                            .font(FontId::monospace(11.5))
-                            .color(palette.calm),
-                    );
-                });
-            });
-            ui.add_space(6.0);
-            draw_dual_sparkline(
-                ui,
-                palette,
-                &self.sparkline,
-                112.0,
-                SparklineSeries {
-                    label: "CPU",
-                    unit: "°C",
-                    color: palette.calm,
-                    min_y: 25.0,
-                    max_y: 95.0,
-                    value_fn: |s| s.cpu_temp_c,
-                },
-                Some(SparklineSeries {
-                    label: "GPU",
-                    unit: "°C",
-                    color: palette.safe,
-                    min_y: 25.0,
-                    max_y: 95.0,
-                    value_fn: |s| s.gpu_temp_c,
-                }),
+            ui.add_space(4.0);
+            let summary = profile_curve_summary(active_profile, &self.draft_curve);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(summary)
+                        .font(FontId::monospace(10.5))
+                        .color(palette.text_muted),
+                )
+                .truncate(),
             );
         });
 
         ui.add_space(8.0);
 
-        // Fan Cards row: Quạt Mainboard vs GPU Fan1
-        card_frame(ui, palette, |ui| {
+        // Bottom card: Dual Compact Horizontal Fan Cards (CPU_FAN1 · NCT6687D + GPU Fan1 · NVML)
+        let _ = col_h;
+        let rem_h = (ui.available_height() - 2.0).max(168.0);
+        card_frame_tight(ui, palette, |ui| {
+            ui.set_min_size(Vec2::new(col_w - 20.0, rem_h - 20.0));
+            ui.set_max_width(col_w - 20.0);
+
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Tốc độ Quạt — Mainboard vs GPU Fan1")
-                        .size(13.0)
+                    egui::RichText::new("Quạt & Rotor trực tiếp")
+                        .size(12.5)
                         .strong(),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Chi tiết →")
+                        .on_hover_text("Mở tab Quạt & Curve")
+                        .clicked()
+                    {
+                        self.tab = ActiveTab::Fans;
+                    }
+                });
             });
             ui.add_space(6.0);
 
-            let mobo_fans: Vec<FanReading> = snap
-                .as_ref()
-                .map(|s| {
-                    s.fan_rpm
-                        .iter()
-                        .filter(|f| f.source == FanSource::Motherboard)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let gpu_fan_rpm = gpu_ref.and_then(|g| g.fan_rpm);
-            let gpu_fan_pct = gpu_ref.and_then(|g| g.fan_pct);
-
-            let mut fan_cards: Vec<FanCardSpec> = Vec::new();
-            if mobo_fans.is_empty() {
-                fan_cards.push(FanCardSpec {
-                    title: "Quạt Mainboard".to_string(),
-                    rpm: None,
-                    duty_pct: None,
-                    angle_rad: self.motion.fan_angles[0],
-                    editable: false,
-                    badge_text: "Chờ Super I/O",
-                });
-            } else {
-                for (idx, fan) in mobo_fans.iter().enumerate() {
-                    let editable = self.fan_write_enabled() && fan.verified_pwm;
-                    let badge_label = if editable {
-                        "Verified PWM"
+            let cpu_fan = snap.and_then(|s| {
+                s.fan_rpm
+                    .iter()
+                    .find(|f| f.source == FanSource::Motherboard && f.channel == 0)
+                    .or_else(|| s.fan_rpm.iter().find(|f| f.source == FanSource::Motherboard))
+            });
+            let (cpu_title, cpu_rpm, cpu_duty, cpu_editable, cpu_badge) = match cpu_fan {
+                Some(f) => {
+                    let editable = self.fan_write_enabled() && f.verified_pwm;
+                    let badge = if editable {
+                        "Verified PWM · ch0"
+                    } else if active_profile == FanProfile::BiosAuto {
+                        "BIOS Auto · Read-Only"
                     } else {
                         "Read-Only"
                     };
-                    fan_cards.push(FanCardSpec {
-                        title: format!("{} (CH{})", fan.label, fan.channel),
-                        rpm: Some(fan.rpm),
-                        duty_pct: fan.duty_pct,
-                        angle_rad: self.motion.fan_angles[idx.min(6)],
+                    (
+                        format!("{} · NCT6687D", f.label),
+                        Some(f.rpm),
+                        f.duty_pct,
                         editable,
-                        badge_text: badge_label,
-                    });
+                        badge,
+                    )
                 }
-            }
-            let gpu_badge = if gpu_fan_rpm == Some(0) {
-                "Zero-RPM • NVML"
+                None => (
+                    "CPU_FAN1 · NCT6687D".to_string(),
+                    None,
+                    None,
+                    false,
+                    if self.needs_admin_elevation() {
+                        "Chờ Admin / PawnIO"
+                    } else {
+                        "Chờ Super I/O"
+                    },
+                ),
+            };
+            render_compact_fan_card(
+                ui,
+                palette,
+                &CompactFanCard {
+                    title: &cpu_title,
+                    rpm: cpu_rpm,
+                    duty_pct: cpu_duty,
+                    angle_rad: self.motion.fan_angles[0],
+                    editable: cpu_editable,
+                    is_fan_stop: false,
+                    status_label: cpu_badge,
+                },
+            );
+
+            ui.add_space(6.0);
+
+            let gpu_ref = snap.and_then(|s| s.gpu.as_ref());
+            let gpu_fan_rpm = gpu_ref.and_then(|g| g.fan_rpm);
+            let gpu_fan_pct = gpu_ref.and_then(|g| g.fan_pct.map(|p| p.min(100) as u8));
+            let fan_stop = is_gpu_fan_stop(gpu_fan_rpm, gpu_fan_pct);
+            let gpu_badge = if fan_stop {
+                "Zero-RPM · An toàn"
             } else {
                 "NVML Read-Only"
             };
-            fan_cards.push(FanCardSpec {
-                title: "GPU Fan1 (GTX 1660 Ti)".to_string(),
-                rpm: gpu_fan_rpm,
-                duty_pct: gpu_fan_pct.map(|p| p.min(100) as u8),
-                angle_rad: self.motion.fan_angles[7],
-                editable: false,
-                badge_text: gpu_badge,
-            });
-            render_fan_cards_grid(ui, palette, &fan_cards);
+            render_compact_fan_card(
+                ui,
+                palette,
+                &CompactFanCard {
+                    title: "GPU Fan1 · NVML",
+                    rpm: gpu_fan_rpm,
+                    duty_pct: gpu_fan_pct,
+                    angle_rad: self.motion.fan_angles[7],
+                    editable: false,
+                    is_fan_stop: fan_stop,
+                    status_label: gpu_badge,
+                },
+            );
         });
     }
 
@@ -1511,8 +2301,8 @@ impl MsiLiteWindowApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new("Kênh chưa xác thực PWM hoặc 0 RPM bị khóa Read-Only")
-                            .size(11.5)
+                        egui::RichText::new("Kênh chưa xác thực hoặc 0 RPM bị khóa Read-Only")
+                            .size(11.0)
                             .color(palette.text_muted),
                     );
                 });
@@ -1520,30 +2310,57 @@ impl MsiLiteWindowApp {
             ui.add_space(6.0);
 
             let mut fan_cards: Vec<FanCardSpec> = Vec::new();
-            for (idx, fan) in mobo_fans.iter().enumerate() {
-                let active_editable =
-                    self.fan_write_enabled() && fan.verified_pwm && fan.rpm > 0;
-                let badge_text = if active_editable {
-                    "Editable PWM"
-                } else {
-                    "Locked Read-Only"
-                };
+            if mobo_fans.is_empty() {
                 fan_cards.push(FanCardSpec {
-                    title: format!("{} • Mainboard", fan.label),
-                    rpm: Some(fan.rpm),
-                    duty_pct: fan.duty_pct,
-                    angle_rad: self.motion.fan_angles[idx.min(6)],
-                    editable: active_editable,
-                    badge_text,
+                    title: "CPU_FAN1 · NCT6687D".to_string(),
+                    rpm: None,
+                    duty_pct: None,
+                    angle_rad: self.motion.fan_angles[0],
+                    editable: false,
+                    is_fan_stop: false,
+                    badge_text: if self.needs_admin_elevation() {
+                        "Chờ Admin / PawnIO"
+                    } else {
+                        "Chờ Super I/O"
+                    },
                 });
+            } else {
+                for (idx, fan) in mobo_fans.iter().enumerate() {
+                    let active_editable =
+                        self.fan_write_enabled() && fan.verified_pwm && fan.rpm > 0;
+                    let badge_text = if active_editable {
+                        "Editable PWM · ch0"
+                    } else if fan.rpm == 0 {
+                        "Locked 0 RPM (Read-Only)"
+                    } else {
+                        "Locked Read-Only"
+                    };
+                    fan_cards.push(FanCardSpec {
+                        title: format!("{} · CH{}", fan.label, fan.channel),
+                        rpm: Some(fan.rpm),
+                        duty_pct: fan.duty_pct,
+                        angle_rad: self.motion.fan_angles[idx.min(6)],
+                        editable: active_editable,
+                        is_fan_stop: false,
+                        badge_text,
+                    });
+                }
             }
+            let gpu_rpm = gpu_ref.and_then(|g| g.fan_rpm);
+            let gpu_pct = gpu_ref.and_then(|g| g.fan_pct.map(|p| p.min(100) as u8));
+            let gpu_stop = is_gpu_fan_stop(gpu_rpm, gpu_pct);
             fan_cards.push(FanCardSpec {
-                title: "GPU Fan1 • NVML".to_string(),
-                rpm: gpu_ref.and_then(|g| g.fan_rpm),
-                duty_pct: gpu_ref.and_then(|g| g.fan_pct.map(|p| p.min(100) as u8)),
+                title: "GPU Fan1 · NVML".to_string(),
+                rpm: gpu_rpm,
+                duty_pct: gpu_pct,
                 angle_rad: self.motion.fan_angles[7],
                 editable: false,
-                badge_text: "Read-Only Telemetry",
+                is_fan_stop: gpu_stop,
+                badge_text: if gpu_stop {
+                    "Fan-Stop · NVML"
+                } else {
+                    "Read-Only Telemetry"
+                },
             });
             render_fan_cards_grid(ui, palette, &fan_cards);
         });
@@ -1564,15 +2381,20 @@ impl MsiLiteWindowApp {
                         self.draft_curve.points.push(new_point);
                         sort_curve_points(&mut self.draft_curve.points);
                     }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{:.0}°C → {:.0}% | Ramp-down: {}s",
-                            self.motion.op_dot_temp,
-                            self.motion.op_dot_duty,
+                    let op_str = match snap.as_ref().and_then(effective_display_duty) {
+                        Some(d) => format!(
+                            "{:.0}°C → {}% | Ramp-down: {}s",
+                            self.motion.op_dot_temp, d, self.draft_curve.ramp_down_delay_secs
+                        ),
+                        None => format!(
+                            "Chờ cảm biến / BIOS Auto | Ramp-down: {}s",
                             self.draft_curve.ramp_down_delay_secs
-                        ))
-                        .font(FontId::monospace(11.5))
-                        .color(palette.text_secondary),
+                        ),
+                    };
+                    ui.label(
+                        egui::RichText::new(op_str)
+                            .font(FontId::monospace(11.0))
+                            .color(palette.text_secondary),
                     );
                 });
             });
@@ -1587,7 +2409,7 @@ impl MsiLiteWindowApp {
             card_frame(&mut cols[0], palette, |ui| {
                 ui.label(
                     egui::RichText::new("Điểm điều khiển (Control Points)")
-                        .size(13.0)
+                        .size(12.5)
                         .strong(),
                 );
                 ui.add_space(4.0);
@@ -1597,7 +2419,7 @@ impl MsiLiteWindowApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!("#{}", idx + 1))
-                                .font(FontId::monospace(12.0))
+                                .font(FontId::monospace(11.5))
                                 .color(palette.text_muted),
                         );
                         let mut temp = pt.temp_c;
@@ -1638,7 +2460,7 @@ impl MsiLiteWindowApp {
             card_frame(&mut cols[1], palette, |ui| {
                 ui.label(
                     egui::RichText::new("Tham số an toàn & Trễ hạ tốc")
-                        .size(13.0)
+                        .size(12.5)
                         .strong(),
                 );
                 ui.add_space(4.0);
@@ -1668,10 +2490,14 @@ impl MsiLiteWindowApp {
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
-            if ui
-                .button(egui::RichText::new("Lưu & Áp dụng").strong())
-                .clicked()
-            {
+            let apply_btn = egui::Button::new(
+                egui::RichText::new("Lưu & Áp dụng")
+                    .strong()
+                    .color(palette.text_primary),
+            )
+            .fill(palette.accent_soft)
+            .stroke(Stroke::new(1.0, palette.accent));
+            if ui.add(apply_btn).clicked() {
                 let mut curve = self.draft_curve.clone();
                 curve.safety_floor_pct = curve.safety_floor_pct.max(MIN_SAFETY_FLOOR_PCT);
                 enforce_curve_floor(&mut curve.points, curve.safety_floor_pct);
@@ -1691,7 +2517,7 @@ impl MsiLiteWindowApp {
                 }
             }
 
-            if ui.button("BIOS Auto").clicked() {
+            if ui.button("Trả BIOS Auto").clicked() {
                 self.send_command(UiCommand::RestoreBiosAuto);
                 self.toast.show("Đã gửi lệnh trả quạt về BIOS Auto", false);
             }
@@ -1704,9 +2530,9 @@ impl MsiLiteWindowApp {
         palette: &ThemePalette,
         safety_floor: u8,
     ) {
-        let desired_size = Vec2::new(ui.available_width().max(320.0), 220.0);
+        let desired_size = Vec2::new(ui.available_width().max(320.0), 238.0);
         let (outer_rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
-        self.canvas_hovered = response.hovered();
+        self.canvas_hovered = self.canvas_hovered || response.hovered();
         let painter = ui.painter_at(outer_rect);
 
         painter.rect_filled(outer_rect, CornerRadius::same(PILL_RADIUS), palette.bg_base);
@@ -1727,7 +2553,8 @@ impl MsiLiteWindowApp {
         );
 
         let to_screen = |temp_c: f32, duty_pct: f32| -> Pos2 {
-            let tx = ((temp_c - CURVE_TEMP_MIN) / (CURVE_TEMP_MAX - CURVE_TEMP_MIN)).clamp(0.0, 1.0);
+            let tx =
+                ((temp_c - CURVE_TEMP_MIN) / (CURVE_TEMP_MAX - CURVE_TEMP_MIN)).clamp(0.0, 1.0);
             let ty = (duty_pct / 100.0).clamp(0.0, 1.0);
             Pos2::new(
                 plot_rect.min.x + tx * plot_rect.width(),
@@ -1752,10 +2579,10 @@ impl MsiLiteWindowApp {
             Rect::from_min_max(plot_rect.min, Pos2::new(x60, plot_rect.max.y)),
             CornerRadius::ZERO,
             Color32::from_rgba_unmultiplied(
-                palette.calm.r(),
-                palette.calm.g(),
-                palette.calm.b(),
-                if palette.is_dark { 26 } else { 18 },
+                palette.teal.r(),
+                palette.teal.g(),
+                palette.teal.b(),
+                if palette.is_dark { 22 } else { 15 },
             ),
         );
         painter.rect_filled(
@@ -1765,7 +2592,7 @@ impl MsiLiteWindowApp {
                 palette.warm.r(),
                 palette.warm.g(),
                 palette.warm.b(),
-                if palette.is_dark { 20 } else { 16 },
+                if palette.is_dark { 20 } else { 15 },
             ),
         );
         painter.rect_filled(
@@ -1775,11 +2602,10 @@ impl MsiLiteWindowApp {
                 palette.hot.r(),
                 palette.hot.g(),
                 palette.hot.b(),
-                if palette.is_dark { 20 } else { 18 },
+                if palette.is_dark { 20 } else { 16 },
             ),
         );
 
-        // Gridlines & axis labels (drawn BEFORE overlay labels so lines never cut across text)
         let grid_stroke = Stroke::new(1.0, palette.grid_line);
         let font = FontId::monospace(10.5);
 
@@ -1812,7 +2638,7 @@ impl MsiLiteWindowApp {
             );
         }
 
-        // >= 88°C 100% thermal override marker (placed inside >=88°C red zone at 52% duty with opaque pill)
+        // >= 88°C 100% thermal override marker
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(x88, plot_rect.min.y), plot_rect.max),
             CornerRadius::ZERO,
@@ -1853,7 +2679,7 @@ impl MsiLiteWindowApp {
             palette.hot,
         );
 
-        // Safety floor band + clear label
+        // Safety floor band + label
         let floor_y = to_screen(CURVE_TEMP_MIN, safety_floor as f32).y;
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(plot_rect.min.x, floor_y), plot_rect.max),
@@ -1872,7 +2698,7 @@ impl MsiLiteWindowApp {
             palette.warm,
         );
 
-        // Compact legend pill in top-left corner of plot
+        // Compact legend pill
         let legend_rect = Rect::from_min_size(
             Pos2::new(plot_rect.min.x + 8.0, plot_rect.min.y + 6.0),
             Vec2::new(340.0_f32.min(plot_rect.width() - 120.0), 20.0),
@@ -1884,13 +2710,16 @@ impl MsiLiteWindowApp {
                 palette.bg_surface.r(),
                 palette.bg_surface.g(),
                 palette.bg_surface.b(),
-                215,
+                220,
             ),
         );
         painter.text(
             Pos2::new(legend_rect.min.x + 8.0, legend_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            format!("Calm <60° • Warm 60–79° • Hot ≥80° | Dải mờ: ±{:.0}°C Hyst", self.draft_curve.hysteresis_c),
+            format!(
+                "Calm <60° · Warm 60–79° · Hot ≥80° | Dải mờ: ±{:.0}°C Hyst",
+                self.draft_curve.hysteresis_c
+            ),
             FontId::proportional(10.0),
             palette.text_secondary,
         );
@@ -1980,28 +2809,57 @@ impl MsiLiteWindowApp {
             ));
         }
 
-        // Smooth animated operating-point dot tracking (cpu_temp_c, active/target duty)
-        let op_pos = to_screen(self.motion.op_dot_temp, self.motion.op_dot_duty);
-        painter.line_segment(
-            [
-                Pos2::new(op_pos.x, plot_rect.min.y),
-                Pos2::new(op_pos.x, plot_rect.max.y),
-            ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(palette.safe.r(), palette.safe.g(), palette.safe.b(), 140)),
-        );
-        painter.circle_filled(
-            op_pos,
-            10.0,
-            Color32::from_rgba_unmultiplied(palette.safe.r(), palette.safe.g(), palette.safe.b(), 52),
-        );
-        painter.circle_filled(op_pos, 5.2, palette.safe);
-        painter.circle_stroke(op_pos, 5.2, Stroke::new(1.5, palette.bg_base));
+        // Operating-point dot (only when CPU temp is valid)
+        if self.latest_snapshot.as_ref().and_then(|s| s.cpu_temp_c).is_some() {
+            let op_pos = to_screen(self.motion.op_dot_temp, self.motion.op_dot_duty);
+            painter.line_segment(
+                [
+                    Pos2::new(op_pos.x, plot_rect.min.y),
+                    Pos2::new(op_pos.x, plot_rect.max.y),
+                ],
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(
+                        palette.safe.r(),
+                        palette.safe.g(),
+                        palette.safe.b(),
+                        140,
+                    ),
+                ),
+            );
+            painter.circle_filled(
+                op_pos,
+                10.0,
+                Color32::from_rgba_unmultiplied(
+                    palette.safe.r(),
+                    palette.safe.g(),
+                    palette.safe.b(),
+                    52,
+                ),
+            );
+            painter.circle_filled(op_pos, 5.2, palette.safe);
+            painter.circle_stroke(op_pos, 5.2, Stroke::new(1.5, palette.bg_base));
+        }
+
+        // Find hovered node for interactive tooltip
+        let hovered_idx = response.hover_pos().and_then(|pointer| {
+            self.draft_curve
+                .points
+                .iter()
+                .enumerate()
+                .filter_map(|(i, pt)| {
+                    let dist = to_screen(pt.temp_c, pt.duty_pct as f32).distance(pointer);
+                    (dist <= 14.0).then_some((i, dist))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        });
 
         // Rounded draggable control nodes
         for (idx, pt) in self.draft_curve.points.iter().enumerate() {
             let pos = screen_points[idx];
-            let active = self.dragged_point_idx == Some(idx);
-            let radius = if active { 7.5 } else { 6.0 };
+            let active = self.dragged_point_idx == Some(idx) || hovered_idx == Some(idx);
+            let radius = if active { 7.5 } else { 5.8 };
             painter.circle_filled(pos, radius, palette.accent);
             painter.circle_stroke(pos, radius, Stroke::new(1.8, palette.bg_base));
             painter.text(
@@ -2011,6 +2869,28 @@ impl MsiLiteWindowApp {
                 font.clone(),
                 palette.text_primary,
             );
+        }
+
+        // Floating tooltip when dragging or hovering a control point
+        if let Some(idx) = self.dragged_point_idx.or(hovered_idx) {
+            if let Some(pt) = self.draft_curve.points.get(idx) {
+                let pos = screen_points[idx];
+                let tip = format!("Node #{}: {:.0}°C · {}% PWM", idx + 1, pt.temp_c, pt.duty_pct);
+                let galley =
+                    painter.layout_no_wrap(tip, FontId::monospace(10.5), palette.text_primary);
+                let tip_sz = galley.size() + Vec2::new(12.0, 8.0);
+                let tx = (pos.x + 12.0).min(plot_rect.max.x - tip_sz.x - 4.0);
+                let ty = (pos.y - tip_sz.y - 8.0).max(plot_rect.min.y + 4.0);
+                let tip_rect = Rect::from_min_size(Pos2::new(tx, ty), tip_sz);
+                painter.rect_filled(tip_rect, CornerRadius::same(6), palette.bg_elevated);
+                painter.rect_stroke(
+                    tip_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(tip_rect.min + Vec2::new(6.0, 4.0), galley, palette.text_primary);
+            }
         }
     }
 
@@ -2022,7 +2902,7 @@ impl MsiLiteWindowApp {
             .map(|s| s.power_plans.clone())
             .unwrap_or_default();
 
-        // Windows Power Plan selector cards
+        // Windows Power Plan selector cards with distinct plan icons
         card_frame(ui, palette, |ui| {
             ui.horizontal(|ui| {
                 paint_icon(ui, 16.0, |p, r| draw_power_icon(p, r, palette.warm));
@@ -2061,6 +2941,12 @@ impl MsiLiteWindowApp {
                             } else {
                                 Stroke::new(1.0, palette.border_subtle)
                             };
+                            let lower = plan.name.to_ascii_lowercase();
+                            let icon_col = if is_active {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            };
                             let resp = egui::Frame::new()
                                 .fill(bg)
                                 .stroke(stroke)
@@ -2070,6 +2956,17 @@ impl MsiLiteWindowApp {
                                     ui.vertical(|ui| {
                                         ui.set_width((card_w - 22.0).max(140.0));
                                         ui.horizontal(|ui| {
+                                            paint_icon(ui, 16.0, |p, r| {
+                                                if lower.contains("high")
+                                                    || lower.contains("ultimate")
+                                                {
+                                                    draw_power_icon(p, r, icon_col);
+                                                } else if lower.contains("saver") {
+                                                    draw_eco_icon(p, r, icon_col);
+                                                } else {
+                                                    draw_balance_icon(p, r, icon_col);
+                                                }
+                                            });
                                             ui.label(
                                                 egui::RichText::new(&plan.name)
                                                     .size(12.5)
@@ -2080,12 +2977,17 @@ impl MsiLiteWindowApp {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        status_pill(ui, palette.safe, "Active", None);
+                                                        status_pill(
+                                                            ui,
+                                                            palette.safe,
+                                                            "Active",
+                                                            None,
+                                                        );
                                                     },
                                                 );
                                             }
                                         });
-                                        ui.add_space(2.0);
+                                        ui.add_space(3.0);
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(power_plan_subtitle(&plan.name))
@@ -2108,14 +3010,15 @@ impl MsiLiteWindowApp {
                 if let Some((guid, name)) = chosen {
                     self.selected_power_plan_guid = guid.clone();
                     self.send_command(UiCommand::SetPowerPlan(guid));
-                    self.toast.show(format!("Đã kích hoạt Power Plan: {name}"), false);
+                    self.toast
+                        .show(format!("Đã kích hoạt Power Plan: {name}"), false);
                 }
             }
         });
 
         ui.add_space(8.0);
 
-        // Detailed GTX 1660 Ti (NVML) + Backend Diagnostics
+        // Detailed GTX 1660 Ti (NVML) + Backend Diagnostic Lamps
         ui.columns(2, |cols| {
             card_frame(&mut cols[0], palette, |ui| {
                 ui.horizontal(|ui| {
@@ -2129,15 +3032,13 @@ impl MsiLiteWindowApp {
                 ui.add_space(6.0);
 
                 if let Some(gpu) = snap.as_ref().and_then(|s| s.gpu.as_ref()) {
-                    metric_row(ui, palette, "Adapter", &gpu.name);
-                    metric_row(ui, palette, "Nhiệt độ GPU", &fmt_temp(gpu.temp_c));
+                    metric_row(ui, palette, "Adapter", &gpu.name, palette.text_primary);
                     metric_row(
                         ui,
                         palette,
-                        "GPU Utilization",
-                        &gpu.utilization_pct
-                            .map(|u| format!("{u}%"))
-                            .unwrap_or_else(|| "N/A".into()),
+                        "Nhiệt độ GPU",
+                        &fmt_temp(gpu.temp_c),
+                        temp_color(palette, gpu.temp_c),
                     );
                     metric_row(
                         ui,
@@ -2146,6 +3047,7 @@ impl MsiLiteWindowApp {
                         &gpu.clock_mhz
                             .map(|c| format!("{c} MHz"))
                             .unwrap_or_else(|| "N/A".into()),
+                        palette.text_primary,
                     );
                     metric_row(
                         ui,
@@ -2154,20 +3056,51 @@ impl MsiLiteWindowApp {
                         &gpu.power_w
                             .map(|p| format!("{p:.1} W"))
                             .unwrap_or_else(|| "N/A".into()),
+                        palette.warm,
                     );
+                    let fan_pct_u8 = gpu.fan_pct.map(|p| p.min(100) as u8);
+                    let fan_stop = is_gpu_fan_stop(gpu.fan_rpm, fan_pct_u8);
+                    let fan_str = if fan_stop {
+                        "0 RPM · Fan-Stop".to_string()
+                    } else {
+                        format!(
+                            "{} · {}",
+                            gpu.fan_rpm
+                                .map(|r| format!("{r} RPM"))
+                                .unwrap_or_else(|| "-- RPM".into()),
+                            gpu.fan_pct
+                                .map(|f| format!("{f}%"))
+                                .unwrap_or_else(|| "--%".into()),
+                        )
+                    };
                     metric_row(
                         ui,
                         palette,
                         "GPU Fan1",
-                        &format!(
-                            "{} / {}",
-                            gpu.fan_rpm
-                                .map(|r| format!("{r} RPM"))
-                                .unwrap_or_else(|| "N/A".into()),
-                            gpu.fan_pct
-                                .map(|f| format!("{f}%"))
-                                .unwrap_or_else(|| "N/A".into()),
-                        ),
+                        &fan_str,
+                        if fan_stop {
+                            palette.teal
+                        } else {
+                            palette.text_primary
+                        },
+                    );
+                    ui.add_space(5.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "GPU Utilization: {}",
+                            gpu.utilization_pct
+                                .map(|u| format!("{u}%"))
+                                .unwrap_or_else(|| "N/A".into())
+                        ))
+                        .font(FontId::monospace(11.0))
+                        .color(palette.text_secondary),
+                    );
+                    draw_smooth_progress_bar(
+                        ui,
+                        palette,
+                        self.motion.gpu_util_bar,
+                        palette.safe,
+                        6.5,
                     );
                     ui.add_space(4.0);
                     let vram_label = match (gpu.vram_used_mb, gpu.vram_total_mb) {
@@ -2176,15 +3109,15 @@ impl MsiLiteWindowApp {
                     };
                     ui.label(
                         egui::RichText::new(vram_label)
-                            .font(FontId::monospace(11.5))
+                            .font(FontId::monospace(11.0))
                             .color(palette.text_secondary),
                     );
                     draw_smooth_progress_bar(
                         ui,
                         palette,
                         self.motion.vram_bar,
-                        palette.calm,
-                        8.0,
+                        palette.accent,
+                        6.5,
                     );
                 } else {
                     ui.label(
@@ -2197,65 +3130,110 @@ impl MsiLiteWindowApp {
             card_frame(&mut cols[1], palette, |ui| {
                 ui.horizontal(|ui| {
                     paint_icon(ui, 16.0, |p, r| {
-                        draw_shield_icon(p, r, palette.calm, self.board_verified());
+                        draw_shield_icon(p, r, palette.accent, self.board_verified());
                     });
                     ui.label(
-                        egui::RichText::new("Backend & Bảo vệ phần cứng")
+                        egui::RichText::new("Trạng thái Backend & Bảo vệ")
                             .size(13.0)
                             .strong(),
                     );
                 });
                 ui.add_space(6.0);
 
-                let backend = snap
-                    .as_ref()
-                    .map(|s| s.backend_kind.to_string())
-                    .unwrap_or_else(|| "Hybrid".to_string());
-                let pawnio_ready = snap.as_ref().map(|s| s.pawnio_ready).unwrap_or(false);
-                let is_admin = snap.as_ref().map(|s| s.is_admin).unwrap_or(false);
+                let pawnio_ready = snap.as_ref().is_some_and(|s| s.pawnio_ready);
+                let is_admin = snap.as_ref().is_some_and(|s| s.is_admin);
                 let has_nvml = snap.as_ref().and_then(|s| s.gpu.as_ref()).is_some();
                 let conflicts = snap
                     .as_ref()
-                    .map(|s| {
-                        if s.conflict_apps.is_empty() {
-                            "Không phát hiện".to_string()
-                        } else {
-                            s.conflict_apps.join(", ")
-                        }
-                    })
-                    .unwrap_or_else(|| "Không phát hiện".to_string());
+                    .map(|s| s.conflict_apps.clone())
+                    .unwrap_or_default();
 
-                metric_row(
+                lamp_row(
                     ui,
                     palette,
-                    "PawnIO",
-                    if pawnio_ready { "Ready" } else { "Not Ready" },
+                    "PawnIO (\\Device\\PawnIO)",
+                    if pawnio_ready { "Ready" } else { "Standby" },
+                    if pawnio_ready {
+                        palette.safe
+                    } else {
+                        palette.warm
+                    },
+                    pawnio_ready,
                 );
-                metric_row(ui, palette, "Sensor Backend", &backend);
-                metric_row(
+                lamp_row(
+                    ui,
+                    palette,
+                    "LpcIO (NCT6687D)",
+                    if pawnio_ready && self.board_verified() {
+                        "Verified MS-7D20"
+                    } else if pawnio_ready {
+                        "Read-Only"
+                    } else {
+                        "Chờ PawnIO"
+                    },
+                    if pawnio_ready && self.board_verified() {
+                        palette.safe
+                    } else {
+                        palette.readonly
+                    },
+                    pawnio_ready,
+                );
+                lamp_row(
                     ui,
                     palette,
                     "NVML GPU",
                     if has_nvml { "Active" } else { "Unavailable" },
-                );
-                metric_row(ui, palette, "WM_POWERBROADCAST", "Armed (Sleep/Resume)");
-                metric_row(
-                    ui,
-                    palette,
-                    "is_admin",
-                    if is_admin { "true (Admin)" } else { "false (Standard)" },
-                );
-                metric_row(
-                    ui,
-                    palette,
-                    "board_verified",
-                    if self.board_verified() {
-                        "true (MS-7D20)"
+                    if has_nvml {
+                        palette.safe
                     } else {
-                        "false (Read-Only)"
+                        palette.readonly
                     },
+                    has_nvml,
                 );
-                metric_row(ui, palette, "conflict_apps", &conflicts);
+                lamp_row(
+                    ui,
+                    palette,
+                    "WM_POWERBROADCAST",
+                    "Armed (Sleep/Resume)",
+                    palette.calm,
+                    true,
+                );
+                lamp_row(
+                    ui,
+                    palette,
+                    r"Global\Access_ISABUS.HTP.Method",
+                    "Mutex Guarded",
+                    palette.safe,
+                    true,
+                );
+                lamp_row(
+                    ui,
+                    palette,
+                    "Quyền tiến trình",
+                    if is_admin { "Admin" } else { "User" },
+                    if is_admin {
+                        palette.safe
+                    } else {
+                        palette.warm
+                    },
+                    is_admin,
+                );
+                lamp_row(
+                    ui,
+                    palette,
+                    "Xung đột phần mềm quạt",
+                    if conflicts.is_empty() {
+                        "Không phát hiện"
+                    } else {
+                        "Đang chạy!"
+                    },
+                    if conflicts.is_empty() {
+                        palette.safe
+                    } else {
+                        palette.hot
+                    },
+                    conflicts.is_empty(),
+                );
             });
         });
 
@@ -2272,23 +3250,23 @@ impl MsiLiteWindowApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new("■ Clock (MHz)")
-                            .font(FontId::monospace(11.5))
-                            .color(palette.calm),
+                            .font(FontId::monospace(11.0))
+                            .color(palette.accent),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new("■ Power (W)")
-                            .font(FontId::monospace(11.5))
+                            .font(FontId::monospace(11.0))
                             .color(palette.warm),
                     );
                 });
             });
             ui.add_space(6.0);
-            draw_dual_sparkline(
+            let hovered = draw_dual_sparkline(
                 ui,
                 palette,
                 &self.sparkline,
-                96.0,
+                104.0,
                 SparklineSeries {
                     label: "Power",
                     unit: " W",
@@ -2300,20 +3278,21 @@ impl MsiLiteWindowApp {
                 Some(SparklineSeries {
                     label: "Clock",
                     unit: " MHz",
-                    color: palette.calm,
+                    color: palette.accent,
                     min_y: 200.0,
                     max_y: 2100.0,
                     value_fn: |s| s.gpu_clock_mhz,
                 }),
             );
+            self.canvas_hovered = self.canvas_hovered || hovered;
         });
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
-        // Appearance & Motion
+        // Appearance, Accent Preset & Motion
         card_frame(ui, palette, |ui| {
             ui.label(
-                egui::RichText::new("Giao diện & Chuyển động")
+                egui::RichText::new("Giao diện, Accent Preset & Chuyển động")
                     .size(13.0)
                     .strong(),
             );
@@ -2337,6 +3316,51 @@ impl MsiLiteWindowApp {
                 }
             });
 
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Accent Preset:");
+                for preset in AccentPreset::ALL {
+                    let (swatch, _, _) = accent_tokens(palette.is_dark, preset);
+                    let selected = self.ui_settings.accent == preset;
+                    let fill = if selected {
+                        palette.accent_soft
+                    } else {
+                        palette.bg_elevated
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.2, swatch)
+                    } else {
+                        Stroke::new(1.0, palette.border_subtle)
+                    };
+                    let resp = egui::Frame::new()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(PILL_RADIUS))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                paint_icon(ui, 12.0, |p, r| {
+                                    p.circle_filled(r.center(), 4.5, swatch);
+                                });
+                                ui.label(
+                                    egui::RichText::new(preset.to_string())
+                                        .size(12.0)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if resp.clicked() {
+                        self.ui_settings.accent = preset;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
             if ui
                 .checkbox(
                     &mut self.ui_settings.reduced_motion,
@@ -2358,9 +3382,9 @@ impl MsiLiteWindowApp {
             }
             ui.label(
                 egui::RichText::new(
-                    "Lưu ý: Registry/Task Scheduler autostart không bị sửa đổi tự động khi chưa có xác nhận người dùng (Wave 5).",
+                    "Lưu ý: Registry/Task Scheduler autostart không bị sửa đổi tự động khi chưa có xác nhận người dùng.",
                 )
-                .size(11.5)
+                .size(11.0)
                 .color(palette.text_muted),
             );
 
@@ -2428,7 +3452,7 @@ impl MsiLiteWindowApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new("Hỗ trợ MSI Center / MSI Afterburner / JSON")
-                        .size(11.5)
+                        .size(11.0)
                         .color(palette.text_muted),
                 );
                 ui.add_space(4.0);
@@ -2468,7 +3492,10 @@ impl MsiLiteWindowApp {
                         self.send_command(UiCommand::ImportConfigPath(path));
                         self.toast.show("Đã gửi yêu cầu Import Profile cũ", false);
                     } else {
-                        self.toast.show("Hãy nhập hoặc chọn preset đường dẫn trước khi Import", true);
+                        self.toast.show(
+                            "Hãy nhập hoặc chọn preset đường dẫn trước khi Import",
+                            true,
+                        );
                     }
                 }
             });
@@ -2476,11 +3503,11 @@ impl MsiLiteWindowApp {
 
         ui.add_space(8.0);
 
-        // Diagnostics export + read-only paths
+        // Diagnostics export + Version / Module / Paths
         card_frame(ui, palette, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Chẩn đoán & Đường dẫn hệ thống")
+                    egui::RichText::new("Phiên bản, Module & Đường dẫn hệ thống")
                         .size(13.0)
                         .strong(),
                 );
@@ -2499,6 +3526,25 @@ impl MsiLiteWindowApp {
                         }
                     }
                 });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                stat_chip(
+                    ui,
+                    palette,
+                    "Phiên bản",
+                    concat!("msi_lite v", env!("CARGO_PKG_VERSION")),
+                    palette.accent,
+                );
+                stat_chip(ui, palette, "Bo mạch", "MSI B560M-A PRO (MS-7D20)", palette.teal);
+                stat_chip(
+                    ui,
+                    palette,
+                    "Modules",
+                    "PawnIO 2.2.0 · LpcIO.bin · NVML",
+                    palette.text_secondary,
+                );
             });
             ui.add_space(6.0);
 
@@ -2524,6 +3570,55 @@ impl MsiLiteWindowApp {
         });
     }
 
+    fn render_status_footer(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        let floor = self.draft_curve.safety_floor_pct.max(MIN_SAFETY_FLOOR_PCT);
+        let grace = self.draft_polling.wake_grace_secs;
+        let note = self
+            .latest_snapshot
+            .as_ref()
+            .and_then(|s| s.status_note.as_deref())
+            .unwrap_or("An toàn: 0x2E/0x4E bị khóa khi thiếu PawnIO đã xác thực");
+        let log_path = self
+            .state_init
+            .as_ref()
+            .map(|s| s.log_path.clone())
+            .unwrap_or_default();
+
+        egui::Frame::new()
+            .fill(palette.bg_surface)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Safety Floor ≥ {floor}% · Thermal Clamp 88°C · Wake Grace {grace}s"
+                        ))
+                        .font(FontId::monospace(10.5))
+                        .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !log_path.is_empty()
+                            && ui
+                                .small_button("Mở Log")
+                                .on_hover_text("Mở thư mục nhật ký trong Explorer")
+                                .clicked()
+                        {
+                            open_directory_in_shell(&log_path);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(note)
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
+    }
+
     fn export_redacted_diagnostics(&self) -> Result<PathBuf, UiError> {
         let out_path = std::env::temp_dir().join("msi_lite_diag.json");
         let payload = build_redacted_diagnostics_json(
@@ -2543,6 +3638,7 @@ impl eframe::App for MsiLiteWindowApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_ipc_messages(&ctx);
+        self.poll_elevation(&ctx);
 
         if self.capture.is_some() {
             self.step_capture(&ctx);
@@ -2553,14 +3649,27 @@ impl eframe::App for MsiLiteWindowApp {
         }
 
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.05);
+        self.canvas_hovered = false;
         self.update_motion(dt);
-        let palette = apply_theme(&ctx, self.ui_settings.theme, self.ui_settings.reduced_motion);
+        let palette = apply_theme(
+            &ctx,
+            self.ui_settings.theme,
+            self.ui_settings.accent,
+            self.ui_settings.reduced_motion,
+        );
 
         egui::Panel::top("msi_lite_header")
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 self.render_top_header(&ctx, ui, &palette);
+            });
+
+        egui::Panel::bottom("msi_lite_status_footer")
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                self.render_status_footer(ui, &palette);
             });
 
         egui::Panel::left("msi_lite_nav_rail")
@@ -2576,22 +3685,27 @@ impl eframe::App for MsiLiteWindowApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_base)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
-                let content_w = (ui.available_width() - 10.0).max(300.0);
+                let content_w = ui.available_width().max(300.0);
                 self.render_banners(ui, &palette);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(content_w);
-                        match self.tab {
-                            ActiveTab::Overview => self.render_overview_tab(ui, &palette, dt),
-                            ActiveTab::Fans => self.render_fans_tab(ui, &palette),
-                            ActiveTab::PowerGpu => self.render_power_gpu_tab(ui, &palette),
-                            ActiveTab::Settings => self.render_settings_tab(ui, &palette),
-                        }
-                    });
+                if self.tab == ActiveTab::Overview && content_w >= 720.0 && ui.available_height() >= 430.0 {
+                    self.render_overview_tab(ui, &palette, dt);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let scroll_w = (ui.available_width() - 6.0).max(300.0);
+                            ui.set_max_width(scroll_w);
+                            match self.tab {
+                                ActiveTab::Overview => self.render_overview_tab(ui, &palette, dt),
+                                ActiveTab::Fans => self.render_fans_tab(ui, &palette),
+                                ActiveTab::PowerGpu => self.render_power_gpu_tab(ui, &palette),
+                                ActiveTab::Settings => self.render_settings_tab(ui, &palette),
+                            }
+                        });
+                }
             });
 
         draw_toast(
@@ -2609,107 +3723,112 @@ impl eframe::App for MsiLiteWindowApp {
     }
 }
 
-struct FanCardSpec {
-    title: String,
+struct HeroKpiSpec<'a> {
+    title: &'a str,
+    gauge_frac: f32,
+    gauge_style: GaugeStyle,
+    gauge_val: String,
+    gauge_unit: &'a str,
+    line1: String,
+    line2: String,
+    line3: String,
+    bar_frac: f32,
+    bar_color: Color32,
+    icon_fn: &'a dyn Fn(&egui::Painter, Rect),
+}
+
+struct CompactFanCard<'a> {
+    title: &'a str,
     rpm: Option<u32>,
     duty_pct: Option<u8>,
     angle_rad: f32,
     editable: bool,
-    badge_text: &'static str,
+    is_fan_stop: bool,
+    status_label: &'a str,
 }
 
-fn render_fan_cards_grid(
+fn render_compact_fan_card(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
-    cards: &[FanCardSpec],
+    card: &CompactFanCard<'_>,
 ) {
-    let avail = ui.available_width();
-    let cols = if avail >= 720.0 {
-        4
-    } else if avail >= 440.0 {
-        2
-    } else {
-        1
-    };
-    let gap = 8.0;
-    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(150.0);
-
-    for row in cards.chunks(cols) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for card in row {
-                fan_mini_card(ui, palette, card_w, card);
-            }
-        });
-        ui.add_space(4.0);
-    }
-}
-
-fn fan_mini_card(
-    ui: &mut egui::Ui,
-    palette: &ThemePalette,
-    card_w: f32,
-    card: &FanCardSpec,
-) {
-    let badge_col = if card.editable {
+    let ring_col = if card.is_fan_stop {
+        palette.teal
+    } else if card.editable {
         palette.safe
+    } else if card.rpm.unwrap_or(0) > 0 {
+        palette.accent
     } else {
         palette.readonly
     };
+
     egui::Frame::new()
         .fill(palette.bg_elevated)
         .stroke(Stroke::new(1.0, palette.border_subtle))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(9))
         .show(ui, |ui| {
-            let inner_w = (card_w - 22.0).max(120.0);
-            ui.set_min_size(Vec2::new(inner_w, 54.0));
-            ui.set_max_width(inner_w);
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                paint_icon(ui, 24.0, |p, r| {
-                    draw_fan_icon(
+                ui.spacing_mut().item_spacing.x = 10.0;
+                paint_icon(ui, 50.0, |p, r| {
+                    draw_fan_hub_gauge(
                         p,
                         r,
-                        if card.rpm.unwrap_or(0) > 0 {
-                            palette.calm
-                        } else {
-                            palette.readonly
-                        },
+                        palette,
+                        card.duty_pct,
+                        card.rpm,
                         card.angle_rad,
+                        ring_col,
+                        card.is_fan_stop,
                     );
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(&card.title)
+                            egui::RichText::new(card.title)
                                 .size(11.5)
                                 .strong()
                                 .color(palette.text_primary),
                         )
                         .truncate(),
                     );
-                    let rpm_str = card
-                        .rpm
-                        .map(|r| format!("{r} RPM"))
-                        .unwrap_or_else(|| "N/A RPM".to_string());
-                    let duty_str = card
-                        .duty_pct
-                        .map(|d| format!("{d}%"))
-                        .unwrap_or_else(|| "--%".to_string());
-                    ui.label(
-                        egui::RichText::new(format!("{rpm_str} • {duty_str}"))
-                            .font(FontId::monospace(11.5))
-                            .color(palette.text_secondary),
+                    let readout = if card.is_fan_stop {
+                        "0 RPM · Fan-Stop".to_string()
+                    } else {
+                        let rpm_str = card
+                            .rpm
+                            .map(|r| format!("{r} RPM"))
+                            .unwrap_or_else(|| "-- RPM".to_string());
+                        let duty_str = card
+                            .duty_pct
+                            .map(|d| format!("{d}%"))
+                            .unwrap_or_else(|| "--%".to_string());
+                        format!("{rpm_str} · {duty_str}")
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(readout)
+                                .font(FontId::monospace(11.0))
+                                .strong()
+                                .color(if card.is_fan_stop {
+                                    palette.teal
+                                } else {
+                                    palette.text_secondary
+                                }),
+                        )
+                        .truncate(),
                     );
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         paint_icon(ui, 12.0, |p, r| {
-                            draw_lock_icon(p, r, badge_col, !card.editable);
+                            draw_lock_icon(p, r, ring_col, !card.editable);
                         });
                         ui.label(
-                            egui::RichText::new(card.badge_text)
-                                .size(11.0)
-                                .color(badge_col),
+                            egui::RichText::new(card.status_label)
+                                .size(10.5)
+                                .color(ring_col),
                         );
                     });
                 });
@@ -2717,19 +3836,172 @@ fn fan_mini_card(
         });
 }
 
-fn metric_row(ui: &mut egui::Ui, palette: &ThemePalette, label: &str, value: &str) {
+struct FanCardSpec {
+    title: String,
+    rpm: Option<u32>,
+    duty_pct: Option<u8>,
+    angle_rad: f32,
+    editable: bool,
+    is_fan_stop: bool,
+    badge_text: &'static str,
+}
+
+fn render_fan_cards_grid(ui: &mut egui::Ui, palette: &ThemePalette, cards: &[FanCardSpec]) {
+    let avail = ui.available_width();
+    let cols = if avail >= 740.0 && cards.len() >= 4 {
+        4
+    } else if avail >= 460.0 {
+        2
+    } else {
+        1
+    };
+    let gap = 8.0;
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+
+    for row in cards.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for card in row {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(card_w, 70.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_compact_fan_card(
+                            ui,
+                            palette,
+                            &CompactFanCard {
+                                title: &card.title,
+                                rpm: card.rpm,
+                                duty_pct: card.duty_pct,
+                                angle_rad: card.angle_rad,
+                                editable: card.editable,
+                                is_fan_stop: card.is_fan_stop,
+                                status_label: card.badge_text,
+                            },
+                        );
+                    },
+                );
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
+fn toggle_chip(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    color: Color32,
+    enabled: &mut bool,
+) {
+    let fill = if *enabled {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32)
+    } else {
+        palette.bg_elevated
+    };
+    let stroke_col = if *enabled { color } else { palette.border_subtle };
+    let text_col = if *enabled {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).font(FontId::monospace(10.0)).color(text_col));
+        })
+        .response
+        .interact(Sense::click());
+    if resp.clicked() {
+        *enabled = !*enabled;
+    }
+}
+
+fn stat_chip(ui: &mut egui::Ui, palette: &ThemePalette, title: &str, val: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(palette.bg_elevated)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(egui::RichText::new(title).size(10.5).strong().color(color));
+                ui.label(
+                    egui::RichText::new(val)
+                        .font(FontId::monospace(10.5))
+                        .color(palette.text_secondary),
+                );
+            });
+        });
+}
+
+fn ctx_row(ui: &mut egui::Ui, palette: &ThemePalette, key: &str, val: &str, val_col: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(key).size(10.5).color(palette.text_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(val)
+                        .font(FontId::monospace(10.5))
+                        .strong()
+                        .color(val_col),
+                )
+                .truncate(),
+            );
+        });
+    });
+}
+
+fn metric_row(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    value: &str,
+    val_col: Color32,
+) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(format!("{label}:"))
-                .size(12.0)
+                .size(11.5)
                 .color(palette.text_muted),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(value)
-                    .font(FontId::monospace(12.0))
+                    .font(FontId::monospace(11.5))
                     .strong()
-                    .color(palette.text_primary),
+                    .color(val_col),
+            );
+        });
+    });
+}
+
+fn lamp_row(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    value: &str,
+    color: Color32,
+    active: bool,
+) {
+    ui.horizontal(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+        draw_status_lamp(ui.painter(), dot_rect.center(), color, active);
+        ui.label(
+            egui::RichText::new(label)
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(value)
+                    .font(FontId::monospace(11.0))
+                    .strong()
+                    .color(color),
             );
         });
     });
@@ -2739,7 +4011,7 @@ fn readonly_field(ui: &mut egui::Ui, palette: &ThemePalette, label: &str, value:
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(format!("{label}:"))
-                .font(FontId::monospace(12.0))
+                .font(FontId::monospace(11.5))
                 .color(palette.text_muted),
         );
         let mut owned = value.to_string();
@@ -2749,6 +4021,21 @@ fn readonly_field(ui: &mut egui::Ui, palette: &ThemePalette, label: &str, value:
                 .desired_width(ui.available_width()),
         );
     });
+}
+
+fn short_plan_name(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("ultimate") {
+        "Ultimate"
+    } else if lower.contains("high") {
+        "High Perf"
+    } else if lower.contains("saver") {
+        "Power Saver"
+    } else if lower.contains("balanced") {
+        "Balanced"
+    } else {
+        name
+    }
 }
 
 fn power_plan_subtitle(name: &str) -> &'static str {
@@ -2764,10 +4051,131 @@ fn power_plan_subtitle(name: &str) -> &'static str {
     }
 }
 
+fn profile_curve_summary(profile: FanProfile, curve: &CurveConfig) -> String {
+    match profile {
+        FanProfile::BiosAuto => "BIOS Auto: điều tốc phần cứng gốc NCT6687D".to_string(),
+        FanProfile::Silent => "Curve: 35°→25% · 55°→35% · 70°→55% · 82°→85%".to_string(),
+        FanProfile::Balanced => "Curve: 35°→30% · 55°→45% · 70°→70% · 82°→95%".to_string(),
+        FanProfile::Gaming => "Curve: 35°→40% · 50°→60% · 65°→85% · 78°→100%".to_string(),
+        FanProfile::Custom => {
+            let pts: Vec<String> = curve
+                .points
+                .iter()
+                .take(4)
+                .map(|p| format!("{:.0}°→{}%", p.temp_c, p.duty_pct))
+                .collect();
+            format!("Custom: {}", pts.join(" · "))
+        }
+    }
+}
+
+fn primary_mobo_rpm(snap: &TelemetrySnapshot) -> Option<u32> {
+    snap.fan_rpm
+        .iter()
+        .filter(|f| f.source == FanSource::Motherboard)
+        .find(|f| f.channel == 0)
+        .or_else(|| snap.fan_rpm.iter().find(|f| f.source == FanSource::Motherboard))
+        .map(|f| f.rpm)
+}
+
+/// Returns true only when GPU Fan1 is at 0% duty and stopped (0 or unknown RPM).
+pub(crate) fn is_gpu_fan_stop(rpm: Option<u32>, duty_pct: Option<u8>) -> bool {
+    duty_pct == Some(0) && rpm.is_none_or(|r| r == 0)
+}
+
+/// Computes the real PWM duty % to display on the Mainboard card and chart,
+/// strictly avoiding fake `100%` values from `StaleFallback` when sensors are absent.
+pub(crate) fn effective_display_duty(snap: &TelemetrySnapshot) -> Option<u8> {
+    if snap.safety_state == SafetyState::ThermalOverride && snap.cpu_temp_c.is_some() {
+        return Some(100);
+    }
+    if snap.mobo_temp_c.is_none() && snap.fan_rpm.is_empty() {
+        return None;
+    }
+    if snap.fan_write_enabled
+        && snap.active_profile != FanProfile::BiosAuto
+        && snap.safety_state != SafetyState::StaleFallback
+    {
+        return snap.target_duty_pct;
+    }
+    snap.fan_rpm
+        .iter()
+        .filter(|f| f.source == FanSource::Motherboard)
+        .find(|f| f.channel == 0)
+        .or_else(|| snap.fan_rpm.iter().find(|f| f.source == FanSource::Motherboard))
+        .and_then(|f| f.duty_pct)
+}
+
+pub(crate) fn mainboard_status_label(snap: &TelemetrySnapshot) -> &'static str {
+    if snap.safety_state == SafetyState::ThermalOverride && snap.cpu_temp_c.is_some() {
+        "Thermal 100%"
+    } else if !snap.is_admin && !snap.pawnio_ready {
+        "Chờ Admin"
+    } else if !snap.pawnio_ready && snap.fan_rpm.is_empty() {
+        "Standby"
+    } else if snap.active_profile == FanProfile::BiosAuto {
+        "BIOS Auto"
+    } else if snap.fan_write_enabled && snap.safety_state == SafetyState::Normal {
+        "Active PWM"
+    } else {
+        "Read-Only"
+    }
+}
+
+pub(crate) fn mainboard_card_color(palette: &ThemePalette, snap: &TelemetrySnapshot) -> Color32 {
+    if snap.safety_state == SafetyState::ThermalOverride && snap.cpu_temp_c.is_some() {
+        palette.hot
+    } else if snap.safety_state == SafetyState::WakeGrace {
+        palette.calm
+    } else if snap.fan_write_enabled && snap.safety_state == SafetyState::Normal {
+        palette.safe
+    } else {
+        palette.readonly
+    }
+}
+
+pub(crate) fn live_mode_badge(
+    snap: Option<&TelemetrySnapshot>,
+    active_profile: FanProfile,
+    fan_write_enabled: bool,
+    palette: &ThemePalette,
+) -> (&'static str, Color32) {
+    let Some(s) = snap else {
+        return ("READ-ONLY", palette.readonly);
+    };
+    if s.safety_state == SafetyState::ThermalOverride && s.cpu_temp_c.is_some() {
+        ("THERMAL OVERRIDE", palette.hot)
+    } else if s.safety_state == SafetyState::WakeGrace {
+        ("WAKE GRACE", palette.calm)
+    } else if !s.is_admin && !s.pawnio_ready {
+        ("READ-ONLY · USER", palette.warm)
+    } else if fan_write_enabled
+        && active_profile != FanProfile::BiosAuto
+        && s.safety_state == SafetyState::Normal
+    {
+        ("ACTIVE PWM · ch0", palette.safe)
+    } else if active_profile == FanProfile::BiosAuto {
+        if s.pawnio_ready || s.board_verified {
+            ("BIOS AUTO · NCT6687D", palette.calm)
+        } else {
+            ("BIOS AUTO · STANDBY", palette.readonly)
+        }
+    } else {
+        ("READ-ONLY · NCT6687D", palette.readonly)
+    }
+}
+
 fn fmt_temp(temp: Option<f32>) -> String {
     match temp {
         Some(t) if t.is_finite() => format!("{t:.1}°C"),
-        _ => "N/A".to_string(),
+        _ => "--".to_string(),
+    }
+}
+
+fn fmt_temp_compact(temp: Option<f32>) -> String {
+    match temp {
+        Some(t) if t.is_finite() => format!("{t:.0}°C"),
+        _ => "--".to_string(),
     }
 }
 
@@ -2905,6 +4313,53 @@ mod tests {
     use super::*;
     use crate::widgets::SPARKLINE_CAPACITY;
 
+    fn sample_user_stale_snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            timestamp_unix_ms: 0,
+            cpu_temp_c: None,
+            mobo_temp_c: None,
+            cpu_usage_pct: 12.0,
+            ram_used_mb: 6000,
+            ram_total_mb: 16000,
+            fan_rpm: vec![],
+            gpu: None,
+            active_power_plan: None,
+            backend_kind: BackendKind::Hybrid,
+            stale_ticks: 4,
+            safety_state: SafetyState::StaleFallback,
+            active_profile: FanProfile::BiosAuto,
+            target_duty_pct: Some(100),
+            fan_write_enabled: false,
+            board_verified: false,
+            super_io_chip: Some("Nuvoton NCT6687D".to_string()),
+            conflict_apps: vec![],
+            pawnio_ready: false,
+            is_admin: false,
+            status_note: None,
+        }
+    }
+
+    #[test]
+    fn user_stale_fallback_never_displays_fake_100_pwm() {
+        let snap = sample_user_stale_snapshot();
+        assert_eq!(effective_display_duty(&snap), None);
+        assert_eq!(mainboard_status_label(&snap), "Chờ Admin");
+        let palette = ThemePalette::dark();
+        assert_eq!(mainboard_card_color(&palette, &snap), palette.readonly);
+        assert_eq!(
+            live_mode_badge(Some(&snap), snap.active_profile, snap.fan_write_enabled, &palette).0,
+            "READ-ONLY · USER"
+        );
+    }
+
+    #[test]
+    fn gpu_fan_stop_detects_zero_pct_with_none_or_zero_rpm() {
+        assert!(is_gpu_fan_stop(None, Some(0)));
+        assert!(is_gpu_fan_stop(Some(0), Some(0)));
+        assert!(!is_gpu_fan_stop(Some(1200), Some(35)));
+        assert!(!is_gpu_fan_stop(Some(800), Some(0)));
+    }
+
     #[test]
     fn curve_floor_enforces_minimum_25_percent() {
         let mut pts = vec![
@@ -2931,6 +4386,8 @@ mod tests {
             ring.push(SparklineSample {
                 cpu_temp_c: Some(i as f32),
                 gpu_temp_c: None,
+                cpu_load_pct: None,
+                fan_duty_pct: None,
                 gpu_power_w: None,
                 gpu_clock_mhz: None,
             });
@@ -2945,7 +4402,8 @@ mod tests {
 
     #[test]
     fn diagnostics_redacts_windows_username_paths() {
-        let redacted = redact_pii_path(r"C:\Users\Sample User\AppData\Roaming\msi_lite\config.toml");
+        let redacted =
+            redact_pii_path(r"C:\Users\Sample User\AppData\Roaming\msi_lite\config.toml");
         assert!(!redacted.contains("Sample User"));
         assert!(redacted.contains(r"C:\Users\<USER>\AppData\Roaming\msi_lite\config.toml"));
     }

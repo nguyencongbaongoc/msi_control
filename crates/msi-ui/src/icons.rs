@@ -1,4 +1,5 @@
-use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
+use crate::theme::ThemePalette;
+use eframe::egui::{self, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 use msi_contracts::ThemeMode;
 
 /// Allocates a square icon box and invokes `draw_fn` with its [`Painter`] and [`Rect`].
@@ -366,4 +367,210 @@ pub fn draw_lock_icon(painter: &Painter, rect: Rect, color: Color32, locked: boo
         ));
     }
     painter.add(egui::Shape::line(arc_pts, stroke));
+}
+
+/// Crisp vector hexagonal badge logo for `msi_lite` in the top header.
+pub fn draw_logo_badge(painter: &Painter, rect: Rect, palette: &ThemePalette) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let r = s * 0.45;
+    let mut hex = Vec::with_capacity(6);
+    for i in 0..6 {
+        let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 6.0;
+        hex.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+    }
+    painter.add(egui::Shape::convex_polygon(
+        hex.clone(),
+        palette.accent_soft,
+        Stroke::new(1.3, palette.accent),
+    ));
+
+    // Inner stylized 'M' pulse / rotor wing motif
+    let w = s * 0.23;
+    let h = s * 0.19;
+    let pts = vec![
+        Pos2::new(c.x - w, c.y + h),
+        Pos2::new(c.x - w * 0.55, c.y - h),
+        Pos2::new(c.x, c.y + h * 0.25),
+        Pos2::new(c.x + w * 0.55, c.y - h),
+        Pos2::new(c.x + w, c.y + h),
+    ];
+    painter.add(egui::Shape::line(pts, Stroke::new(1.6, palette.text_primary)));
+}
+
+/// Compact rotating 7-blade fan hub with outer PWM duty arc ring.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_fan_hub_gauge(
+    painter: &Painter,
+    rect: Rect,
+    palette: &ThemePalette,
+    duty_pct: Option<u8>,
+    rpm: Option<u32>,
+    angle_rad: f32,
+    ring_color: Color32,
+    is_fan_stop: bool,
+) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let outer_r = s * 0.45;
+    let track_w = (s * 0.085).clamp(3.2, 4.8);
+
+    // Outer background track ring
+    painter.circle_stroke(c, outer_r, Stroke::new(track_w, palette.bg_base));
+    painter.circle_stroke(c, outer_r, Stroke::new(1.0, palette.border_subtle));
+
+    // Active duty arc (starts top 12 o'clock clockwise)
+    let frac = duty_pct
+        .map(|d| (d as f32 / 100.0).clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    if frac > 0.01 {
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = std::f32::consts::TAU * frac;
+        let steps = ((frac * 32.0).ceil() as usize).clamp(4, 32);
+        let mut prev = Pos2::new(c.x + outer_r * start.cos(), c.y + outer_r * start.sin());
+        painter.circle_filled(prev, track_w * 0.5, ring_color);
+        for i in 1..=steps {
+            let a = start + sweep * (i as f32 / steps as f32);
+            let cur = Pos2::new(c.x + outer_r * a.cos(), c.y + outer_r * a.sin());
+            painter.line_segment([prev, cur], Stroke::new(track_w, ring_color));
+            prev = cur;
+        }
+        painter.circle_filled(prev, track_w * 0.5, ring_color);
+    }
+
+    // Inner rotor housing well
+    let inner_r = outer_r - track_w * 0.9;
+    painter.circle_filled(c, inner_r, palette.bg_base);
+
+    // 7-blade swept impeller
+    let spinning = rpm.unwrap_or(0) > 0;
+    let blade_color = if is_fan_stop {
+        Color32::from_rgba_unmultiplied(palette.teal.r(), palette.teal.g(), palette.teal.b(), 105)
+    } else if spinning {
+        Color32::from_rgba_unmultiplied(ring_color.r(), ring_color.g(), ring_color.b(), 205)
+    } else {
+        Color32::from_rgba_unmultiplied(
+            palette.readonly.r(),
+            palette.readonly.g(),
+            palette.readonly.b(),
+            120,
+        )
+    };
+
+    const BLADES: usize = 7;
+    let hub_r = inner_r * 0.30;
+    let tip_r = inner_r * 0.88;
+    for i in 0..BLADES {
+        let base_a = angle_rad + (i as f32) * std::f32::consts::TAU / (BLADES as f32);
+        let p0 = Pos2::new(c.x + hub_r * base_a.cos(), c.y + hub_r * base_a.sin());
+        let p1 = Pos2::new(
+            c.x + (tip_r * 0.68) * (base_a + 0.25).cos(),
+            c.y + (tip_r * 0.68) * (base_a + 0.25).sin(),
+        );
+        let p2 = Pos2::new(
+            c.x + tip_r * (base_a + 0.54).cos(),
+            c.y + tip_r * (base_a + 0.54).sin(),
+        );
+        let p3 = Pos2::new(
+            c.x + (tip_r * 0.72) * (base_a + 0.78).cos(),
+            c.y + (tip_r * 0.72) * (base_a + 0.78).sin(),
+        );
+        let p4 = Pos2::new(
+            c.x + hub_r * (base_a + 0.48).cos(),
+            c.y + hub_r * (base_a + 0.48).sin(),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![p0, p1, p2, p3, p4],
+            blade_color,
+            Stroke::NONE,
+        ));
+    }
+
+    // Center hub + subtle inner ring
+    painter.circle_filled(c, hub_r + 1.0, palette.bg_elevated);
+    painter.circle_stroke(c, hub_r + 1.0, Stroke::new(1.0, ring_color));
+    painter.circle_filled(c, (hub_r * 0.42).max(1.8), ring_color);
+
+    if duty_pct.is_none() && rpm.is_none() {
+        painter.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            "?",
+            FontId::monospace((s * 0.19).max(9.0)),
+            palette.text_muted,
+        );
+    }
+}
+
+/// Balance scale / bars icon for Balanced Power Plan.
+pub fn draw_balance_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((s * 0.085).max(1.2), color);
+    painter.line_segment(
+        [
+            Pos2::new(c.x - s * 0.34, c.y - s * 0.14),
+            Pos2::new(c.x + s * 0.34, c.y - s * 0.14),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x, c.y - s * 0.28),
+            Pos2::new(c.x, c.y + s * 0.32),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - s * 0.22, c.y + s * 0.32),
+            Pos2::new(c.x + s * 0.22, c.y + s * 0.32),
+        ],
+        stroke,
+    );
+    painter.circle_stroke(Pos2::new(c.x - s * 0.26, c.y + s * 0.08), s * 0.11, stroke);
+    painter.circle_stroke(Pos2::new(c.x + s * 0.26, c.y + s * 0.08), s * 0.11, stroke);
+}
+
+/// Leaf / eco icon for Power Saver plan.
+pub fn draw_eco_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((s * 0.085).max(1.2), color);
+    let pts = vec![
+        Pos2::new(c.x - s * 0.30, c.y + s * 0.24),
+        Pos2::new(c.x - s * 0.28, c.y - s * 0.14),
+        Pos2::new(c.x + s * 0.04, c.y - s * 0.36),
+        Pos2::new(c.x + s * 0.34, c.y - s * 0.30),
+        Pos2::new(c.x + s * 0.28, c.y + s * 0.08),
+        Pos2::new(c.x - s * 0.02, c.y + s * 0.28),
+    ];
+    painter.add(egui::Shape::closed_line(pts, stroke));
+    painter.line_segment(
+        [
+            Pos2::new(c.x - s * 0.34, c.y + s * 0.34),
+            Pos2::new(c.x + s * 0.18, c.y - s * 0.14),
+        ],
+        stroke,
+    );
+}
+
+/// Accent swatch ring icon.
+pub fn draw_accent_dot_icon(painter: &Painter, rect: Rect, accent: Color32, ring: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    painter.circle_stroke(c, s * 0.38, Stroke::new(1.2, ring));
+    painter.circle_filled(c, s * 0.24, accent);
+}
+
+/// Diagnostic status lamp (filled + soft outer halo when active).
+pub fn draw_status_lamp(painter: &Painter, center: Pos2, color: Color32, active: bool) {
+    if active {
+        painter.circle_filled(
+            center,
+            5.2,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 58),
+        );
+    }
+    painter.circle_filled(center, 3.0, color);
 }

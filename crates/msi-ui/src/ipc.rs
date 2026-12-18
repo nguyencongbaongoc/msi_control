@@ -137,6 +137,7 @@ mod tests {
             polling: PollingConfig::default(),
             power_plans: vec![],
             fan_write_enabled: false,
+            enable_fan_write_requested: false,
             board_verified: false,
             super_io_chip: Some("Nuvoton NCT6687D".to_string()),
             ui_settings: UiSettings::default(),
